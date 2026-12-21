@@ -2446,6 +2446,350 @@ router.post('/tools/bulk-claim', async (req, res) => {
 		});
 	}
 });
+// Live FC (Free Cash / Food Coin) checker helpers — 100% Swiggy/Toing API verified
+const extractLiveFreeCashAmount = (cartData) => {
+	if (!cartData || typeof cartData !== 'object') return 0;
+	let best = 0;
+	const consider = (val) => {
+		const n = Math.abs(Math.round(Number(String(val ?? 0).replace(/[^\d.-]/g, '')) || 0));
+		if (Number.isFinite(n) && n > best) best = n;
+	};
+	const rows = Array.isArray(cartData.rendering_details) ? cartData.rendering_details : [];
+	for (const r of rows) {
+		const k = String(r?.key || '').toLowerCase();
+		const txt = String(r?.display_text || '').toLowerCase();
+		if (
+			k === 'offercashreward' ||
+			k.includes('freecash') ||
+			k.includes('free_cash') ||
+			k.includes('food_coin') ||
+			k.includes('foodcoin') ||
+			/free\s*cash|food\s*coin|offer\s*cash/i.test(txt)
+		) {
+			consider(r?.value ?? r?.intermediateText ?? 0);
+		}
+	}
+	consider(cartData.free_cash_applied);
+	consider(cartData.offer_cash_reward);
+	consider(cartData.trade_discount_reward_amount);
+	consider(cartData.trade_discount_effective_reward_amount);
+	consider(cartData.swiggy_money);
+	consider(cartData.free_cash);
+	consider(cartData.freeCash);
+	const headers = Array.isArray(cartData.appliedTradeCampaignHeaders) ? cartData.appliedTradeCampaignHeaders : [];
+	for (const h of headers) {
+		const tag = `${h?.discountType || ''} ${h?.shareType || ''} ${h?.rewardType || ''} ${h?.campaignId || ''}`.toUpperCase();
+		if (/FREE_CASH|FOOD_COIN|OFFER_CASH|REFERRAL_CASH/.test(tag)) {
+			consider(h?.discountAmount ?? h?.amount ?? 0);
+		}
+	}
+	return best;
+};
+
+const checkAccountFreeCashLive = async (creds = {}) => {
+	const phone = String(creds.phone || '').replace(/\D/g, '').slice(-10) || 'JSON';
+	const userName = String(creds.userName || creds.name || 'Toing User');
+	let tid = String(creds.tid || '').trim();
+	const token = String(creds.token || '').trim();
+	let sid = String(creds.sid || '').trim();
+	const deviceId = String(creds.deviceId || '').trim();
+	const userId = String(creds.userId || creds.customerId || '').trim() || extractUserIdFromTid(tid);
+	const checkedAt = Date.now();
+
+	if (!tid || !token) {
+		return {
+			accountId: creds.accountId || null,
+			phone,
+			userName,
+			status: 'expired',
+			isFresh: false,
+			isUsed: false,
+			fcAmount: 0,
+			pastOrdersCount: 0,
+			reason: 'Missing session tokens — login again',
+			checkedAt,
+		};
+	}
+
+	// Upgrade to official Toing-channel TID if needed
+	if (typeof SwiggyService.ensureToingSession === 'function') {
+		try {
+			const upg = await SwiggyService.ensureToingSession({ tid, token, sid, deviceId });
+			if (upg?.upgraded && upg.tid) {
+				tid = upg.tid;
+				sid = upg.sid || sid;
+			}
+		} catch (e) {}
+	}
+
+	const checkPayload = {
+		address_nudge_check: false,
+		batch_opt_in: false,
+		first_time_user: true,
+		cart_type: 'REGULAR',
+		selected_sla_option: 'STANDARD',
+		customer_selected_sla_option: '',
+		delivery_type_opt_in: false,
+		cart_journey_ctx: {
+			cart_category_type: '',
+			cart_initialization_source: '',
+			request_contexts: [],
+		},
+		cartLatLong: {
+			lat: 23.2571349,
+			lng: 77.4606519,
+		},
+		cart_saved_preferences: {
+			is_cutlery_opted: 'false',
+			is_free_cash_opted: 'true',
+		},
+		cutleryComments: '',
+		address_id: '',
+		restaurantId: '794529',
+		parent_restaurant_id: '794529',
+		restaurantName: "La Pino'z Pizza",
+		couponCode: '',
+		cartItems: [{
+			menu_item_id: '128653439',
+			quantity: 1,
+			addons: [],
+			variants: [],
+			cost: 13900,
+		}],
+	};
+
+	let upd = null;
+	let isDead = false;
+	let lastErr = '';
+	for (let attempt = 0; attempt < 2; attempt++) {
+		upd = await SwiggyService.runWithSession(
+			{ sid, deviceId, customerId: userId, userId },
+			() => SwiggyService.updateCart(checkPayload, tid, token, userId)
+		);
+		if (upd?.success && upd?.data?.data && upd.data.data.order_total !== undefined) break;
+		const errRaw = typeof upd?.error === 'string' ? upd.error : JSON.stringify(upd?.error || upd?.data || '');
+		const isHtmlErr = /<!doctype|<html|<meta|<script/i.test(errRaw);
+		lastErr = isHtmlErr
+			? 'Swiggy server busy'
+			: String(upd?.data?.statusMessage || upd?.error?.statusMessage || errRaw).replace(/\s+/g, ' ').slice(0, 100);
+		if (/unauthorized|unauthenticated|session.*expired|invalid.*token|please\s*login/i.test(errRaw) || upd?.data?.statusCode === 401) {
+			isDead = true;
+			break;
+		}
+		if (attempt === 0) await new Promise((r) => setTimeout(r, 900));
+	}
+
+	if (isDead) {
+		return {
+			accountId: creds.accountId || null,
+			phone,
+			userName,
+			status: 'expired',
+			isFresh: false,
+			isUsed: false,
+			fcAmount: 0,
+			pastOrdersCount: 0,
+			reason: 'Session expired — login again to check',
+			checkedAt,
+		};
+	}
+
+	const d = upd?.data?.data;
+	if (!upd?.success || !d || d.order_total === undefined) {
+		// Auth probe to distinguish expired session from temporary Swiggy outage
+		try {
+			const profRes = await axios.get('https://profile.swiggy.com/api/v1/referrer/check', {
+				headers: {
+					'user-agent': 'Swiggy-Android',
+					'x-channel': 'toing-app',
+					accept: 'application/json',
+					tid,
+					token,
+				},
+				timeout: 8000,
+			});
+			if (profRes?.data?.statusCode === 401 || profRes?.data?.statusCode === 403) {
+				return {
+					accountId: creds.accountId || null,
+					phone,
+					userName,
+					status: 'expired',
+					isFresh: false,
+					isUsed: false,
+					fcAmount: 0,
+					pastOrdersCount: 0,
+					reason: 'Session expired — login again to check',
+					checkedAt,
+				};
+			}
+		} catch (pe) {
+			const st = pe?.response?.status;
+			if (st === 401 || st === 403) {
+				return {
+					accountId: creds.accountId || null,
+					phone,
+					userName,
+					status: 'expired',
+					isFresh: false,
+					isUsed: false,
+					fcAmount: 0,
+					pastOrdersCount: 0,
+					reason: 'Session expired — login again to check',
+					checkedAt,
+				};
+			}
+		}
+		return {
+			accountId: creds.accountId || null,
+			phone,
+			userName,
+			status: 'error',
+			isFresh: false,
+			isUsed: false,
+			fcAmount: 0,
+			pastOrdersCount: 0,
+			reason: lastErr ? `${lastErr} — tap Retry` : 'Could not verify on Swiggy — tap Retry',
+			checkedAt,
+		};
+	}
+
+	const fcAmount = extractLiveFreeCashAmount(d);
+	if (fcAmount > 0) {
+		return {
+			accountId: creds.accountId || null,
+			phone,
+			userName,
+			status: 'fresh',
+			isFresh: true,
+			isUsed: false,
+			fcAmount,
+			pastOrdersCount: 0,
+			reason: `₹${fcAmount} Free Cash active & ready to use`,
+			checkedAt,
+		};
+	}
+
+	// Cross-check live order history when FC is ₹0 for exact explanation
+	let pastOrdersCount = 0;
+	let usedOrderDiscount = false;
+	let lastOrderRest = '';
+	try {
+		const sOrders = await SwiggyService.runWithSession(
+			{ sid, deviceId, customerId: userId, userId },
+			() => SwiggyService.getOrders(10, tid, token, 23.2571349, 77.4606519)
+		);
+		const orders = sOrders?.orders || sOrders?.data?.data?.orders || [];
+		const validOrders = orders.filter((o) => !/cancel|fail|reject/i.test(String(o?.order_status || '')));
+		pastOrdersCount = validOrders.length;
+		if (validOrders.length > 0) {
+			lastOrderRest = String(validOrders[0]?.restaurant_name || '').slice(0, 36);
+			usedOrderDiscount = validOrders.some((o) => Number(o?.order_discount || 0) > 0 || Number(o?.trade_discount || 0) > 0);
+		}
+	} catch (e) {}
+
+	let reason = '₹0 Free Cash available — already used or not eligible';
+	if (usedOrderDiscount) {
+		reason = lastOrderRest
+			? `FC already used on past order (${lastOrderRest})`
+			: 'FC already used on a previous order';
+	} else if (pastOrdersCount > 0) {
+		reason = `${pastOrdersCount} past order${pastOrdersCount > 1 ? 's' : ''} found — FC not available (₹0)`;
+	}
+
+	return {
+		accountId: creds.accountId || null,
+		phone,
+		userName,
+		status: 'used',
+		isFresh: false,
+		isUsed: true,
+		fcAmount: 0,
+		pastOrdersCount,
+		reason,
+		checkedAt,
+	};
+};
+
+router.post('/tools/check-fc', async (req, res) => {
+	try {
+		const tgUserId = getTgUserId(req);
+		const { accountId, checkAll, rawJson } = req.body || {};
+
+		// Mode 1: Quick check pasted Toing JSON without importing
+		if (typeof rawJson === 'string' && rawJson.trim()) {
+			let parsed = null;
+			try {
+				parsed = JSON.parse(rawJson.trim());
+			} catch (e) {
+				return res.status(400).json({ success: false, error: 'Invalid JSON format' });
+			}
+			const src = Array.isArray(parsed) ? parsed[0] : (parsed?.rawSession || parsed?.data || parsed);
+			const result = await checkAccountFreeCashLive({
+				phone: src?.mobile || src?.phone || src?.phoneNumber || 'JSON',
+				userName: src?.name || src?.userName || 'JSON Account',
+				tid: src?.tid || src?.TID || '',
+				token: src?.token || src?.TOKEN || '',
+				sid: src?.sid || src?.SID || '',
+				deviceId: src?.deviceId || src?.device_id || src?.swuid || '',
+				userId: src?.customerId || src?.userId || src?.user_id || '',
+			});
+			return res.json({ success: true, mode: 'json', results: [result] });
+		}
+
+		const accounts = await AccountRepo.getAll(tgUserId);
+		if (!accounts || accounts.length === 0) {
+			return res.json({ success: true, mode: checkAll ? 'all' : 'single', results: [] });
+		}
+
+		let targets = [];
+		if (checkAll) {
+			targets = accounts.slice(0, 15);
+		} else if (accountId) {
+			const match = accounts.find((a) => String(a._id) === String(accountId) || String(a.id) === String(accountId));
+			if (!match) {
+				return res.status(404).json({ success: false, error: 'Account not found' });
+			}
+			targets = [match];
+		} else {
+			const active = accounts.find((a) => a.isActive) || accounts[0];
+			targets = [active];
+		}
+
+		// Run live checks with small concurrency limit (2) to stay reliable against Swiggy WAF
+		const results = new Array(targets.length);
+		let idx = 0;
+		const worker = async () => {
+			while (idx < targets.length) {
+				const cur = idx++;
+				const acc = targets[cur];
+				const raw = acc.rawSession || {};
+				results[cur] = await checkAccountFreeCashLive({
+					accountId: String(acc._id || acc.id || ''),
+					phone: acc.phone,
+					userName: acc.userName,
+					tid: acc.tid || raw.tid || '',
+					token: acc.token || raw.token || '',
+					sid: raw.sid || '',
+					deviceId: raw.deviceId || raw.device_id || raw.swuid || '',
+					userId: acc.userId || raw.customerId || raw.userId || '',
+				});
+			}
+		};
+		await Promise.all([worker(), ...(targets.length > 1 ? [worker()] : [])]);
+
+		return res.json({
+			success: true,
+			mode: checkAll ? 'all' : 'single',
+			totalAccounts: accounts.length,
+			checkedCount: results.length,
+			results,
+		});
+	} catch (err) {
+		console.error('[Check FC] Error:', err);
+		res.status(500).json({ success: false, error: err.message || 'Check FC failed' });
+	}
+});
+
 router.post('/tools/bulk-order', async (req, res) => {
 	try {
 		const tgUserId = getTgUserId(req);

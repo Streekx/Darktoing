@@ -225,7 +225,10 @@ function switchTab(tabName) {
 	// Hide delivery banner on search, menu, cart and bulk tabs (matches decoders_toingbot)
 	const deliveryBanner = document.getElementById('deliveryBanner');
 	if (deliveryBanner) {
-		deliveryBanner.style.display = (tabName === 'search' || tabName === 'menu' || tabName === 'cart' || tabName === 'bulk') ? 'none' : 'flex';
+		deliveryBanner.style.display = (tabName === 'search' || tabName === 'menu' || tabName === 'cart' || tabName === 'bulk' || tabName === 'checkfc') ? 'none' : 'flex';
+	}
+	if (tabName === 'checkfc' && typeof renderCheckFcList === 'function') {
+		renderCheckFcList();
 	}
 	// Handle sticky pay bar vs floating cart bar
 	const stickyPayBar = document.getElementById('cartStickyPayBar');
@@ -3966,3 +3969,239 @@ function pickCurrentLocationForSearch() {
 		maximumAge: 0
 	});
 }
+
+/* =========================================================
+   CHECK FC — Live Swiggy/Toing Free Cash Verification
+   ========================================================= */
+state.fcResults = state.fcResults || {};
+state.fcFilter = state.fcFilter || 'all';
+
+function setCheckFcFilter(filter) {
+	state.fcFilter = filter || 'all';
+	const map = {
+		all: 'fcFilterAll',
+		fresh: 'fcFilterFresh',
+		used: 'fcFilterUsed',
+	};
+	Object.entries(map).forEach(([key, id]) => {
+		const el = document.getElementById(id);
+		if (el) el.classList.toggle('active', key === state.fcFilter);
+	});
+	renderCheckFcList();
+}
+
+function formatFcTime(ts) {
+	if (!ts) return '';
+	try {
+		return new Date(ts).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
+	} catch (e) {
+		return '';
+	}
+}
+
+function renderFcBadgeHtml(res) {
+	if (!res) return '<span class="checkfc-badge idle">Not Checked</span>';
+	if (res.status === 'fresh') return `<span class="checkfc-badge fresh">FRESH · ₹${Number(res.fcAmount || 0)}</span>`;
+	if (res.status === 'used') return '<span class="checkfc-badge used">USED · ₹0</span>';
+	if (res.status === 'expired') return '<span class="checkfc-badge expired">EXPIRED</span>';
+	return '<span class="checkfc-badge error">RETRY</span>';
+}
+
+function renderFcStats() {
+	const accounts = Array.isArray(state.accounts) ? state.accounts : [];
+	let fresh = 0;
+	let used = 0;
+	let other = 0;
+	accounts.forEach((acc) => {
+		const id = String(acc._id || acc.id || '');
+		const r = state.fcResults[id];
+		if (!r) return;
+		if (r.status === 'fresh') fresh++;
+		else if (r.status === 'used') used++;
+		else other++;
+	});
+	const fEl = document.getElementById('fcStatFresh');
+	const uEl = document.getElementById('fcStatUsed');
+	const oEl = document.getElementById('fcStatOther');
+	if (fEl) fEl.textContent = String(fresh);
+	if (uEl) uEl.textContent = String(used);
+	if (oEl) oEl.textContent = String(other);
+}
+
+function renderCheckFcList() {
+	renderFcStats();
+	const listEl = document.getElementById('checkfcAccountsList');
+	if (!listEl) return;
+	const accounts = Array.isArray(state.accounts) ? state.accounts : [];
+	if (accounts.length === 0) {
+		listEl.innerHTML = `
+			<div class="empty-hint" style="padding:28px 16px; background:var(--bg-card); border-radius:16px; border:1px solid var(--border-color); text-align:center;">
+				<strong style="font-size:14.5px; color:var(--text-main); display:block; margin-bottom:4px;">No Accounts Added</strong>
+				<p style="font-size:12px; color:var(--text-muted); margin-bottom:12px;">Add an account or use Quick Check JSON below to verify FC status.</p>
+				<button type="button" class="btn-primary btn-sm" onclick="switchTab('accounts')" style="margin:0 auto;">Go to Accounts</button>
+			</div>`;
+		return;
+	}
+
+	const filtered = accounts.filter((acc) => {
+		const r = state.fcResults[String(acc._id || acc.id || '')];
+		if (state.fcFilter === 'fresh') return r && r.status === 'fresh';
+		if (state.fcFilter === 'used') return r && r.status === 'used';
+		return true;
+	});
+
+	if (filtered.length === 0) {
+		listEl.innerHTML = `
+			<div class="empty-hint" style="padding:22px 16px; background:var(--bg-card); border-radius:16px; border:1px solid var(--border-color); text-align:center;">
+				<p style="font-size:12.5px; color:var(--text-muted); margin:0;">No accounts match "${escapeHtml(state.fcFilter)}" yet.</p>
+			</div>`;
+		return;
+	}
+
+	listEl.innerHTML = filtered.map((acc) => {
+		const id = String(acc._id || acc.id || '');
+		const r = state.fcResults[id];
+		const statusClass = r ? `status-${r.status}` : '';
+		const phone = escapeHtml(String(acc.phone || 'Unknown'));
+		const name = escapeHtml(String(acc.userName || 'Toing User'));
+		const activeTag = acc.isActive ? ' · Active' : '';
+		const timeStr = r?.checkedAt ? ` (${formatFcTime(r.checkedAt)})` : '';
+		const reasonText = r
+			? `${escapeHtml(String(r.reason || ''))}${timeStr}`
+			: 'Tap Check to verify live FC eligibility on Swiggy';
+		const btnLabel = r ? 'Re-check' : 'Check FC';
+		return `
+			<div class="checkfc-card ${statusClass}" id="fc-card-${escapeHtml(id)}">
+				<div class="checkfc-card-top">
+					<div class="checkfc-acc-meta">
+						<div class="checkfc-phone">+91 ${phone}</div>
+						<div class="checkfc-name">${name}${activeTag}</div>
+					</div>
+					${renderFcBadgeHtml(r)}
+				</div>
+				<div class="checkfc-card-bottom">
+					<div class="checkfc-reason">${reasonText}</div>
+					<button type="button" class="checkfc-btn-single" id="fc-btn-${escapeHtml(id)}" onclick="checkSingleAccountFc('${escapeHtml(id)}')">${btnLabel}</button>
+				</div>
+			</div>`;
+	}).join('');
+}
+
+async function checkSingleAccountFc(accountId) {
+	const btn = document.getElementById(`fc-btn-${accountId}`);
+	if (btn) {
+		btn.disabled = true;
+		btn.textContent = 'Checking...';
+	}
+	try {
+		const res = await fetch('/api/tools/check-fc', {
+			method: 'POST',
+			headers: { 'Content-Type': 'application/json' },
+			body: JSON.stringify({ accountId }),
+		});
+		const data = await res.json();
+		if (data.success && Array.isArray(data.results) && data.results[0]) {
+			const r = data.results[0];
+			state.fcResults[String(accountId)] = r;
+			if (r.status === 'fresh') showToast(`FC Fresh! ₹${r.fcAmount} ready to use`);
+			else if (r.status === 'used') showToast('FC Used / ₹0 on this account', true);
+			else showToast(r.reason || 'Could not verify FC', true);
+		} else {
+			showToast(data.error || 'FC check failed', true);
+		}
+	} catch (e) {
+		showToast('Network error while checking FC', true);
+	} finally {
+		renderCheckFcList();
+	}
+}
+
+async function checkAllAccountsFc() {
+	if (!Array.isArray(state.accounts) || state.accounts.length === 0) {
+		showToast('Add an account first to check FC', true);
+		return;
+	}
+	const btn = document.getElementById('btnCheckAllFc');
+	if (btn) setButtonLoading(btn, true, 'Checking all accounts...');
+	try {
+		const res = await fetch('/api/tools/check-fc', {
+			method: 'POST',
+			headers: { 'Content-Type': 'application/json' },
+			body: JSON.stringify({ checkAll: true }),
+		});
+		const data = await res.json();
+		if (data.success && Array.isArray(data.results)) {
+			let fresh = 0;
+			let used = 0;
+			data.results.forEach((r) => {
+				if (r && r.accountId) state.fcResults[String(r.accountId)] = r;
+				if (r?.status === 'fresh') fresh++;
+				else if (r?.status === 'used') used++;
+			});
+			showToast(`Checked ${data.results.length}: ${fresh} Fresh · ${used} Used`);
+		} else {
+			showToast(data.error || 'FC check failed', true);
+		}
+	} catch (e) {
+		showToast('Network error while checking FC', true);
+	} finally {
+		if (btn) setButtonLoading(btn, false);
+		renderCheckFcList();
+	}
+}
+
+function toggleFcJsonDrawer() {
+	const body = document.getElementById('fcJsonBody');
+	const chev = document.getElementById('fcJsonChevron');
+	if (!body) return;
+	const hidden = body.classList.toggle('hidden');
+	if (chev) chev.textContent = hidden ? '+' : '−';
+}
+
+async function checkJsonFc() {
+	const input = document.getElementById('inputFcRawJson');
+	const out = document.getElementById('fcJsonResult');
+	const btn = document.getElementById('btnCheckJsonFc');
+	const rawJson = (input?.value || '').trim();
+	if (!rawJson) {
+		showToast('Paste a Toing JSON first', true);
+		return;
+	}
+	if (btn) setButtonLoading(btn, true, 'Checking JSON...');
+	if (out) out.innerHTML = '';
+	try {
+		const res = await fetch('/api/tools/check-fc', {
+			method: 'POST',
+			headers: { 'Content-Type': 'application/json' },
+			body: JSON.stringify({ rawJson }),
+		});
+		const data = await res.json();
+		if (data.success && Array.isArray(data.results) && data.results[0]) {
+			const r = data.results[0];
+			if (out) {
+				out.innerHTML = `
+					<div class="checkfc-card status-${escapeHtml(r.status)}" style="margin-top:4px; box-shadow:none;">
+						<div class="checkfc-card-top">
+							<div class="checkfc-acc-meta">
+								<div class="checkfc-phone">${escapeHtml(r.phone === 'JSON' ? 'JSON Session' : '+91 ' + r.phone)}</div>
+								<div class="checkfc-name">${escapeHtml(r.userName || 'Toing User')}</div>
+							</div>
+							${renderFcBadgeHtml(r)}
+						</div>
+						<div class="checkfc-card-bottom">
+							<div class="checkfc-reason">${escapeHtml(r.reason || '')}</div>
+						</div>
+					</div>`;
+			}
+			if (r.status === 'fresh') showToast(`FC Fresh! ₹${r.fcAmount} ready to use`);
+			else showToast(r.reason || 'FC check complete', r.status !== 'fresh');
+		} else {
+			showToast(data.error || 'Invalid JSON', true);
+		}
+	} catch (e) {
+		showToast('Network error while checking JSON', true);
+	} finally {
+		if (btn) setButtonLoading(btn, false);
+	}
+}
+
