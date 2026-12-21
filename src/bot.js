@@ -451,6 +451,10 @@ const initBot = (webAppUrl) => {
 					text: '🎁 Refer & Earn',
 					callback_data: 'bulk_refer_home',
 					style: 'success'
+				}, {
+					text: '💬 Support',
+					url: 'https://t.me/Dark_toing_support_bot',
+					style: 'primary'
 				}],
 			];
 			if (isAdminUser(tgUid)) {

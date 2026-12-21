@@ -263,6 +263,10 @@
         <span>IP Verification</span>
         <span class="check-val" id="chkIp">Pending</span>
       </div>
+      <div class="check-row">
+        <span>Country &amp; VPN Check</span>
+        <span class="check-val" id="chkNetwork">Pending</span>
+      </div>
     </div>
 
     <button class="btn btn-primary" id="actionBtn" type="button">Verify My Device &amp; IP</button>
@@ -288,6 +292,7 @@
       const chkTg = document.getElementById('chkTg');
       const chkDevice = document.getElementById('chkDevice');
       const chkIp = document.getElementById('chkIp');
+      const chkNetwork = document.getElementById('chkNetwork');
       const actionBtn = document.getElementById('actionBtn');
       const closeBtn = document.getElementById('closeBtn');
       const noteEl = document.getElementById('note');
@@ -431,6 +436,7 @@
         descEl.textContent = 'Please wait a moment while we verify this device and network.';
         setCheck(chkDevice, 'Scanning...', '');
         setCheck(chkIp, 'Checking...', '');
+        setCheck(chkNetwork, 'Checking...', '');
 
         try {
           const deviceHash = await computeDeviceHash();
@@ -453,10 +459,11 @@
             setIcon('success', '✓');
             titleEl.textContent = data.alreadyVerified ? 'Already Verified' : 'Device Verified';
             descEl.textContent = data.referralCredited
-              ? 'Your device and IP are verified, and your referrer has been credited. You can return to the bot now.'
-              : 'Your device and IP are verified! You can return to Dark Toing and start using the bot.';
+              ? 'Your device, IP, and Indian network are verified, and your referrer has been credited. You can return to the bot now.'
+              : 'Your device, IP, and Indian network are verified! You can return to Dark Toing and start using the bot.';
             setCheck(chkDevice, 'Verified', 'ok');
             setCheck(chkIp, 'Verified', 'ok');
+            setCheck(chkNetwork, 'India (Clean)', 'ok');
             actionBtn.hidden = true;
             closeBtn.hidden = false;
             noteEl.textContent = 'One device and IP are now linked to your account.';
@@ -465,32 +472,48 @@
 
           setIcon('danger', '×');
           const reason = String(data.reason || '');
-          if (reason === 'DUPLICATE_DEVICE') {
+          if (reason === 'VPN_DETECTED') {
+            titleEl.textContent = 'VPN / Proxy Detected';
+            descEl.textContent = data.error || 'VPN, proxy, or hosting network is not allowed. Please turn off VPN and use normal Indian mobile data.';
+            setCheck(chkDevice, 'Checked', 'ok');
+            setCheck(chkIp, 'Blocked', 'fail');
+            setCheck(chkNetwork, 'VPN Detected', 'fail');
+          } else if (reason === 'FOREIGN_COUNTRY') {
+            titleEl.textContent = 'Foreign Country Blocked';
+            descEl.textContent = data.error || 'Only Indian users are allowed. Foreign IPs are strictly blocked.';
+            setCheck(chkDevice, 'Checked', 'ok');
+            setCheck(chkIp, 'Blocked', 'fail');
+            setCheck(chkNetwork, data.country ? ('Blocked (' + String(data.country) + ')') : 'Not India', 'fail');
+          } else if (reason === 'DUPLICATE_DEVICE') {
             titleEl.textContent = 'Device Already Linked';
             descEl.textContent = 'This device is already verified with another Dark Toing account. Only 1 account per device is allowed.';
             setCheck(chkDevice, 'Duplicate', 'fail');
             setCheck(chkIp, 'Blocked', 'fail');
+            setCheck(chkNetwork, 'India (Clean)', 'ok');
           } else if (reason === 'DUPLICATE_IP') {
             titleEl.textContent = 'IP Already Linked';
-            descEl.textContent = 'This IP address is already verified with another Dark Toing account. Please switch to your own network (mobile data) and retry.';
+            descEl.textContent = 'This IP address is already verified with another Dark Toing account. Only 1 account per IP is allowed.';
             setCheck(chkDevice, 'Checked', 'ok');
             setCheck(chkIp, 'Duplicate', 'fail');
+            setCheck(chkNetwork, 'India (Clean)', 'ok');
           } else {
             titleEl.textContent = 'Verification Failed';
             descEl.textContent = data.error || 'Could not verify your device. Please reopen the link from the Telegram bot.';
             setCheck(chkDevice, 'Failed', 'fail');
             setCheck(chkIp, 'Failed', 'fail');
+            setCheck(chkNetwork, 'Failed', 'fail');
           }
           actionBtn.disabled = false;
           actionBtn.textContent = 'Retry Verification';
           closeBtn.hidden = false;
-          noteEl.textContent = 'Failed verification does not grant referral credit.';
+          noteEl.textContent = 'VPN, proxy, foreign IPs, and duplicate devices are not allowed.';
         } catch (err) {
           setIcon('danger', '×');
           titleEl.textContent = 'Connection Error';
           descEl.textContent = 'Unable to reach the server. Please check your internet connection and try again.';
           setCheck(chkDevice, 'Error', 'fail');
           setCheck(chkIp, 'Error', 'fail');
+          setCheck(chkNetwork, 'Error', 'fail');
           actionBtn.disabled = false;
           actionBtn.textContent = 'Retry Verification';
         }

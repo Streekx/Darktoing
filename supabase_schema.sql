@@ -101,7 +101,7 @@ create table if not exists public.verifications (
   ip_hash text not null default '',
   user_agent text not null default '',
   status text not null default 'failed' check (status in ('verified', 'failed')),
-  fail_reason text not null default '' check (fail_reason in ('', 'DUPLICATE_DEVICE', 'DUPLICATE_IP')),
+  fail_reason text not null default '' check (fail_reason in ('', 'DUPLICATE_DEVICE', 'DUPLICATE_IP', 'VPN_DETECTED', 'FOREIGN_COUNTRY')),
   verified_at timestamptz,
   created_at timestamptz not null default now(),
   updated_at timestamptz not null default now()

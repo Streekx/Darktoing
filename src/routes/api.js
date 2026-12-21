@@ -1,6 +1,7 @@
 const express = require('express');
 const axios = require('axios');
 const crypto = require('crypto');
+const net = require('net');
 const router = express.Router();
 const {
 	AccountRepo
@@ -2807,11 +2808,177 @@ router.get('/verify/status', async (req, res) => {
 	}
 });
 
+const ipSecurityCache = new Map(); // ip -> { expiresAt, result }
+const IP_CACHE_TTL_MS = 10 * 60 * 1000;
+const VPN_ISP_KEYWORDS = /\b(vpn|proxy|tor|nordvpn|expressvpn|surfshark|proton|cyberghost|mullvad|windscribe|private\s*internet\s*access|pia|ipvanish|vyprvpn|tunnelbear|hotspot\s*shield|warp|cloudflare\s*warp|m247|datacamp|digitalocean|linode|akamai|vultr|hetzner|ovh|contabo|choopa|oracle\s*cloud|amazon\s*aws|amazonaws|google\s*cloud|microsoft\s*azure|hosting|datacenter|data\s*center|colocation|server|vps)\b/i;
+
+function isPrivateOrLocalIp(ip) {
+	if (!ip) return true;
+	if (ip === '127.0.0.1' || ip === '::1' || ip === 'localhost') return true;
+	if (/^10\./.test(ip) || /^192\.168\./.test(ip) || /^172\.(1[6-9]|2\d|3[01])\./.test(ip)) return true;
+	if (/^(fc|fd|fe80):/i.test(ip)) return true;
+	return false;
+}
+
+function isNonIndiaTimezone(tz) {
+	const clean = String(tz || '').trim();
+	if (!clean) return false;
+	if (/^Asia\/(Kolkata|Calcutta)$/i.test(clean)) return false;
+	// Flag obvious foreign/VPN browser timezones (ignore generic UTC/GMT)
+	if (/^(UTC|GMT|Etc\/UTC|Etc\/GMT)$/i.test(clean)) return false;
+	return /^(America|Europe|Australia|Africa|Pacific|Atlantic|Antarctica|Arctic|Asia)\//i.test(clean);
+}
+
+async function inspectIpSecurity(clientIp, req, clientTz = '') {
+	const cleanIp = String(clientIp || '').trim();
+	if (!cleanIp || !net.isIP(cleanIp)) {
+		return { ok: false, reason: 'INVALID_IP', error: 'Invalid IP address detected. Please disable VPN/proxy and retry.' };
+	}
+
+	// Cloudflare edge country header (if present)
+	const cfCountry = String(req.headers['cf-ipcountry'] || '').trim().toUpperCase();
+	if (cfCountry === 'T1') {
+		return {
+			ok: false,
+			reason: 'VPN_DETECTED',
+			country: 'TOR',
+			error: 'Tor / VPN connection detected. Please turn off VPN/Proxy and use your normal Indian mobile data.',
+		};
+	}
+	if (cfCountry && cfCountry !== 'XX' && cfCountry !== 'IN') {
+		return {
+			ok: false,
+			reason: 'FOREIGN_COUNTRY',
+			country: cfCountry,
+			error: `Only Indian users are allowed (Detected: ${cfCountry}). Foreign IP & VPN are blocked.`,
+		};
+	}
+
+	// Check local/private loopback only on non-production dev environments
+	if (isPrivateOrLocalIp(cleanIp)) {
+		if (process.env.NODE_ENV === 'production' || process.env.RENDER) {
+			return {
+				ok: false,
+				reason: 'VPN_DETECTED',
+				error: 'Private/proxy IP detected. Please use your direct Indian mobile network.',
+			};
+		}
+		if (isNonIndiaTimezone(clientTz)) {
+			return {
+				ok: false,
+				reason: 'FOREIGN_COUNTRY',
+				country: clientTz,
+				error: 'Foreign timezone/location detected. Only India is allowed.',
+			};
+		}
+		return { ok: true, country: 'IN', skippedLocal: true };
+	}
+
+	const cached = ipSecurityCache.get(cleanIp);
+	let intel = null;
+	if (cached && cached.expiresAt > Date.now()) {
+		intel = cached.result;
+	} else {
+		const encoded = encodeURIComponent(cleanIp);
+		const [ipApiRes, ipWhoRes] = await Promise.allSettled([
+			axios.get(
+				`http://ip-api.com/json/${encoded}?fields=status,countryCode,country,isp,org,as,proxy,hosting,mobile`,
+				{ timeout: 4500 }
+			),
+			axios.get(`https://ipwho.is/${encoded}`, { timeout: 4500 }),
+		]);
+
+		let countryCode = '';
+		let countryName = '';
+		let isProxyOrVpn = false;
+		let isHosting = false;
+		let networkText = '';
+		let gotData = false;
+
+		if (ipApiRes.status === 'fulfilled' && ipApiRes.value?.data?.status === 'success') {
+			const d = ipApiRes.value.data;
+			gotData = true;
+			countryCode = String(d.countryCode || '').toUpperCase();
+			countryName = String(d.country || countryCode || '');
+			if (d.proxy === true) isProxyOrVpn = true;
+			if (d.hosting === true) isHosting = true;
+			networkText += ` ${d.isp || ''} ${d.org || ''} ${d.as || ''}`;
+		}
+
+		if (ipWhoRes.status === 'fulfilled' && ipWhoRes.value?.data?.success === true) {
+			const d = ipWhoRes.value.data;
+			gotData = true;
+			if (!countryCode) countryCode = String(d.country_code || '').toUpperCase();
+			if (!countryName) countryName = String(d.country || countryCode || '');
+			const sec = d.security || {};
+			if (sec.vpn || sec.proxy || sec.tor || sec.relay || sec.hosting) {
+				isProxyOrVpn = true;
+			}
+			const conn = d.connection || {};
+			networkText += ` ${conn.isp || ''} ${conn.org || ''} ${conn.domain || ''}`;
+		}
+
+		if (!gotData) {
+			// Fail closed so VPN/foreign traffic can never bypass verification during API outage
+			return {
+				ok: false,
+				reason: 'GEO_UNAVAILABLE',
+				transient: true,
+				error: 'Network verification service is temporarily busy. Please retry in a few seconds.',
+			};
+		}
+
+		if (VPN_ISP_KEYWORDS.test(networkText)) {
+			isProxyOrVpn = true;
+		}
+
+		intel = {
+			countryCode,
+			countryName,
+			isProxyOrVpn: isProxyOrVpn || isHosting,
+		};
+
+		if (ipSecurityCache.size > 5000) ipSecurityCache.clear();
+		ipSecurityCache.set(cleanIp, { expiresAt: Date.now() + IP_CACHE_TTL_MS, result: intel });
+	}
+
+	if (intel.isProxyOrVpn) {
+		return {
+			ok: false,
+			reason: 'VPN_DETECTED',
+			country: intel.countryCode || '',
+			error: 'VPN / Proxy / Hosting network detected! Please turn off VPN/Proxy and use your normal Indian mobile data.',
+		};
+	}
+
+	if (!intel.countryCode || intel.countryCode !== 'IN') {
+		return {
+			ok: false,
+			reason: 'FOREIGN_COUNTRY',
+			country: intel.countryCode || 'UNKNOWN',
+			error: `Foreign country detected (${intel.countryName || intel.countryCode || 'Non-India'}). Only Indian users are allowed.`,
+		};
+	}
+
+	// Secondary cross-check: if IP says India but browser reports foreign timezone, flag VPN mismatch
+	if (isNonIndiaTimezone(clientTz)) {
+		return {
+			ok: false,
+			reason: 'VPN_DETECTED',
+			country: intel.countryCode,
+			error: 'VPN / location mismatch detected. Please turn off VPN and set device timezone to India (IST).',
+		};
+	}
+
+	return { ok: true, country: 'IN' };
+}
+
 router.post('/verify/device', async (req, res) => {
 	try {
 		const body = req.body && typeof req.body === 'object' ? req.body : {};
 		const initData = String(body.initData || req.headers['x-tg-init-data'] || '').trim();
 		const rawDeviceHash = String(body.deviceHash || '').trim().toLowerCase();
+		const clientTz = String(body.meta?.tz || '').trim().slice(0, 64);
 
 		const botToken = getCleanBotToken();
 		if (!botToken) {
@@ -2841,7 +3008,7 @@ router.post('/verify/device', async (req, res) => {
 
 		const tgUserId = auth.tgUserId;
 		const clientIp = extractClientIp(req);
-		if (!clientIp || clientIp === 'unknown') {
+		if (!clientIp || clientIp === 'unknown' || !net.isIP(clientIp)) {
 			return res.status(400).json({
 				success: false,
 				verified: false,
@@ -2849,9 +3016,50 @@ router.post('/verify/device', async (req, res) => {
 				error: 'Could not detect a valid IP address. Please disable VPN/proxy and retry.',
 			});
 		}
+
 		const deviceHash = hashIdentifier(`dev:${rawDeviceHash}`);
 		const ipHash = hashIdentifier(`ip:${clientIp}`);
 		const userAgent = String(req.headers['user-agent'] || '').slice(0, 300);
+
+		// Strict server-side VPN / Proxy / Hosting & Foreign Country (India-only) check
+		const ipCheck = await inspectIpSecurity(clientIp, req, clientTz);
+		if (!ipCheck.ok) {
+			if (ipCheck.transient) {
+				return res.status(503).json({
+					success: false,
+					verified: false,
+					reason: ipCheck.reason,
+					error: ipCheck.error,
+				});
+			}
+
+			await VerificationRepo.recordFailure({
+				tgUserId,
+				deviceHash,
+				ipHash,
+				userAgent,
+				failReason: ipCheck.reason === 'FOREIGN_COUNTRY' ? 'FOREIGN_COUNTRY' : 'VPN_DETECTED',
+			});
+
+			const failInfo = await BulkAccessRepo.markReferralFailed(tgUserId);
+			if (failInfo?.failed && failInfo.referrerId) {
+				const reasonLabel = ipCheck.reason === 'FOREIGN_COUNTRY'
+					? 'foreign country IP'
+					: 'VPN / Proxy / Hosting network';
+				sendVerifyBotMessage(
+					failInfo.referrerId,
+					`⚠️ <b>Referral Verification Failed</b>\n\nAapke link se join kiye user ka verification fail ho gaya (${reasonLabel}).\nIs refer par koi credit nahi diya jayega.`
+				);
+			}
+
+			return res.status(403).json({
+				success: false,
+				verified: false,
+				reason: ipCheck.reason,
+				country: ipCheck.country || '',
+				error: ipCheck.error,
+			});
+		}
 
 		const result = await VerificationRepo.verifyAndBind({
 			tgUserId,

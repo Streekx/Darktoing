@@ -56,6 +56,48 @@ const VerificationRepo = {
     return Boolean(rec && rec.status === 'verified');
   },
 
+  async recordFailure({ tgUserId, deviceHash = '', ipHash = '', userAgent = '', failReason = '' }) {
+    const uid = normalizeUserId(tgUserId);
+    const dHash = normalizeHash(deviceHash);
+    const iHash = normalizeHash(ipHash);
+    const ua = String(userAgent || '').slice(0, 300);
+    const allowedReasons = new Set(['', 'DUPLICATE_DEVICE', 'DUPLICATE_IP', 'VPN_DETECTED', 'FOREIGN_COUNTRY']);
+    const reason = allowedReasons.has(String(failReason || '')) ? String(failReason || '') : '';
+    if (!uid) return;
+
+    const existing = await this.getByUser(uid);
+    if (existing && existing.status === 'verified') return;
+
+    const sb = getClient();
+    if (sb) {
+      const { error } = await sb.from('verifications').upsert(
+        {
+          telegram_user_id: uid,
+          device_hash: dHash,
+          ip_hash: iHash,
+          user_agent: ua,
+          status: 'failed',
+          fail_reason: reason,
+          verified_at: null,
+          updated_at: new Date().toISOString(),
+        },
+        { onConflict: 'telegram_user_id' }
+      );
+      if (!error) return;
+      if (isTableMissingError(error)) warnMissingTableOnce(error);
+    }
+
+    memByUser.set(uid, {
+      telegramUserId: uid,
+      deviceHash: dHash,
+      ipHash: iHash,
+      userAgent: ua,
+      status: 'failed',
+      failReason: reason,
+      verifiedAt: null,
+    });
+  },
+
   async verifyAndBind({ tgUserId, deviceHash, ipHash, userAgent = '' }) {
     const uid = normalizeUserId(tgUserId);
     const dHash = normalizeHash(deviceHash);
