@@ -202,9 +202,9 @@ const WalletRepo = {
     return { success: true, balance: w.balance };
   },
 
-  async deductOrderFee(tgUserId, fee = 3, orderId = '') {
+  async deductOrderFee(tgUserId, fee = 0, orderId = '') {
     const uid = normUid(tgUserId);
-    const amt = Math.max(0, Number(fee ?? 3));
+    const amt = Math.max(0, Number(fee ?? 0));
 
     if (mongoose.connection.readyState === 1) {
       if (orderId) {
@@ -252,9 +252,9 @@ const WalletRepo = {
     return { success: true, balance: w.balance };
   },
 
-  async refundOrderFee(tgUserId, fee = 3, reason = 'Order Failed Refund') {
+  async refundOrderFee(tgUserId, fee = 0, reason = 'Order Failed Refund') {
     const uid = normUid(tgUserId);
-    const amt = Number(fee || 3);
+    const amt = Number(fee || 0);
 
     if (mongoose.connection.readyState === 1) {
       const updated = await WalletModel.findOneAndUpdate(

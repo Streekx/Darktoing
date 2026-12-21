@@ -10,7 +10,7 @@ const settingsSchema = new mongoose.Schema(
     },
     orderFee: {
       type: Number,
-      default: 3,
+      default: 0,
       min: 0,
     },
     minDeposit: {
@@ -100,7 +100,7 @@ const memBulkAccess = new Map();
 
 let memSettings = {
   key: 'app_config',
-  orderFee: 3,
+  orderFee: 0,
   minDeposit: 15,
   forceJoinEnabled: false,
   forceJoinChannel: '',
@@ -109,7 +109,7 @@ let memSettings = {
 };
 
 const formatSettings = (doc) => ({
-  orderFee: Number(doc?.orderFee ?? 3),
+  orderFee: 0,
   minDeposit: Number(doc?.minDeposit ?? 15),
   forceJoinEnabled: Boolean(doc?.forceJoinEnabled),
   forceJoinChannel: String(doc?.forceJoinChannel || ''),
@@ -122,7 +122,7 @@ const SettingsRepo = {
     if (mongoose.connection.readyState === 1) {
       let doc = await SettingsModel.findOne({ key: 'app_config' });
       if (!doc) {
-        doc = await SettingsModel.create({ key: 'app_config', orderFee: 3, minDeposit: 15 });
+        doc = await SettingsModel.create({ key: 'app_config', orderFee: 0, minDeposit: 0 });
       }
       return formatSettings(doc);
     }

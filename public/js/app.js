@@ -2824,14 +2824,7 @@ async function handlePlaceOrder() {
 		showToast('Add items to cart before placing order!', true);
 		return;
 	}
-	// Enforce dynamic order fee in wallet
-	const reqFee = Number(state.orderFee ?? 3);
-	const reqMin = Number(state.minDeposit ?? 15);
-	if (reqFee > 0 && (state.walletBalance || 0) < reqFee) {
-		showToast(`₹${reqFee} order fee required! Please deposit min ₹${reqMin} in wallet.`, true);
-		openWalletModal();
-		return;
-	}
+	// Orders are completely free — no order fee or deposit check required.
 	const btn = document.getElementById('btnPlaceOrder');
 	const stickyBtn = document.getElementById('btnStickyPayOrder');
 	if (btn) setButtonLoading(btn, true, 'Placing Order...');
@@ -2866,12 +2859,6 @@ async function handlePlaceOrder() {
 			}),
 		});
 		const data = await res.json();
-		if (data.code === 'INSUFFICIENT_WALLET_BALANCE') {
-			showToast(data.error || '₹3 order fee required! Min ₹15 deposit.', true);
-			loadWallet();
-			openWalletModal();
-			return;
-		}
 		if (data.success && data.order_id) {
 			loadWallet();
 			const pmUp = String(data.payment_code || payMethod || '').toUpperCase();
@@ -2908,68 +2895,22 @@ async function handlePlaceOrder() {
 	}
 }
 // ==========================================
-// 7. BOT WALLET & BHARATPE RECHARGE (₹3 FEE, MIN ₹15 DEPOSIT)
+// 7. ORDERING IS FREE (NO FEE, NO DEPOSIT)
 // ==========================================
 let bharatPePollTimer = null;
 let activeRechargeRefId = '';
 async function loadWallet() {
-	try {
-		const res = await fetch('/api/wallet');
-		const data = await res.json();
-		if (data.success) {
-			state.walletBalance = Number(data.balance || 0);
-			state.orderFee = Number(data.orderFee ?? 3);
-			state.minDeposit = Number(data.minDeposit ?? 15);
-			state.isAdmin = Boolean(data.isAdmin);
-			state.walletTxns = data.transactions || [];
-			updateWalletUi();
-			renderWalletTransactions();
-		}
-	} catch (e) {}
+	state.walletBalance = 0;
+	state.orderFee = 0;
+	state.minDeposit = 0;
+	state.walletTxns = [];
+	updateWalletUi();
 }
 
 function updateWalletUi() {
-	const bal = Number(state.walletBalance || 0);
-	const fee = Number(state.orderFee ?? 3);
-	const minDep = Number(state.minDeposit ?? 15);
-	const pillText = document.getElementById('walletBalanceText');
-	if (pillText) pillText.textContent = `₹${bal}`;
-	const modalBal = document.getElementById('modalWalletBal');
-	if (modalBal) modalBal.textContent = `₹${bal}`;
-	const feeLbl = document.getElementById('walletOrderFeeLabel');
-	if (feeLbl) feeLbl.textContent = `₹${fee} / order`;
-	const minLbl = document.getElementById('walletMinDepLabel');
-	if (minLbl) minLbl.textContent = `₹${minDep}`;
-	const minPrompt = document.getElementById('walletMinDepPrompt');
-	if (minPrompt) minPrompt.textContent = `Select Recharge Amount (Min ₹${minDep})`;
-	const amtInput = document.getElementById('inputRechargeAmount');
-	if (amtInput) {
-		amtInput.min = String(minDep);
-		if (!amtInput.value || Number(amtInput.value) < minDep) amtInput.value = minDep;
-	}
-	const chipsWrap = document.getElementById('walletQuickChips');
-	if (chipsWrap) {
-		const presets = [minDep, minDep * 2, minDep * 4, minDep * 10];
-		chipsWrap.innerHTML = presets.map((v, idx) => {
-			const ordersTxt = fee > 0 ? ` (${Math.floor(v / fee)} Orders)` : '';
-			return `<button type="button" class="acc-chip ${idx === 0 ? 'active' : ''}" onclick="setRechargeAmount(${v})">₹${v}${idx < 3 ? ordersTxt : ''}</button>`;
-		}).join('');
-	}
-	const adminBox = document.getElementById('adminFeeSettingsBox');
-	if (adminBox) {
-		if (state.isAdmin) {
-			adminBox.classList.remove('hidden');
-			const fIn = document.getElementById('adminInputOrderFee');
-			const mIn = document.getElementById('adminInputMinDeposit');
-			if (fIn && document.activeElement !== fIn) fIn.value = fee;
-			if (mIn && document.activeElement !== mIn) mIn.value = minDep;
-		} else {
-			adminBox.classList.add('hidden');
-		}
-	}
 	const stickyBtn = document.getElementById('btnStickyPayOrder');
 	if (stickyBtn && !stickyBtn.disabled) {
-		stickyBtn.innerHTML = (fee > 0 && bal < fee) ? `<svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2"><rect x="1" y="4" width="22" height="16" rx="2" ry="2"></rect><line x1="1" y1="10" x2="23" y2="10"></line></svg><span id="stickyPayBtnText">Add order fee</span>` : `<svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2"><polyline points="20 6 9 17 4 12"></polyline></svg><span id="stickyPayBtnText">Place Order${fee > 0 ? ` (₹${fee} Fee)` : ''}</span>`;
+		stickyBtn.innerHTML = `<svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2"><polyline points="20 6 9 17 4 12"></polyline></svg><span id="stickyPayBtnText">Place Order</span>`;
 	}
 }
 async function saveAdminFeeSettings() {
@@ -3008,45 +2949,16 @@ async function saveAdminFeeSettings() {
 	}
 }
 
-function renderWalletTransactions() {
-	const box = document.getElementById('walletTxnsList');
-	if (!box) return;
-	const txns = state.walletTxns || [];
-	if (txns.length === 0) {
-		box.innerHTML = '<div>No transactions yet. Deposit min ₹15 to start ordering.</div>';
-		return;
-	}
-	box.innerHTML = txns.map((t) => {
-		const isCredit = t.type === 'CREDIT';
-		return `<div style="display:flex; justify-content:space-between; padding:4px 0; border-bottom:1px dashed var(--border-color);">
-      <span style="color:var(--text-main);">${t.description || t.type}</span>
-      <strong style="color:${isCredit ? '#16a34a' : '#dc2626'};">${isCredit ? '+' : '-'}₹${t.amount}</strong>
-    </div>`;
-	}).join('');
-}
+function renderWalletTransactions() {}
 
 function openWalletModal() {
-	resetWalletModalStep();
-	loadWallet();
-	document.getElementById('modalWalletRecharge').classList.remove('hidden');
+	showToast('Dark Toing is 100% free — no deposit required!');
 }
 
-function closeWalletModal() {
-	if (bharatPePollTimer) {
-		clearInterval(bharatPePollTimer);
-		bharatPePollTimer = null;
-	}
-	closeModal('modalWalletRecharge');
-}
+function closeWalletModal() {}
 
 function resetWalletModalStep() {
-	if (bharatPePollTimer) {
-		clearInterval(bharatPePollTimer);
-		bharatPePollTimer = null;
-	}
 	activeRechargeRefId = '';
-	document.getElementById('walletAmountStep').classList.remove('hidden');
-	document.getElementById('walletQrStep').classList.add('hidden');
 }
 
 function setRechargeAmount(amt) {

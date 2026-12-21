@@ -4023,11 +4023,6 @@ select:focus {
         </div>
       </div>
       <div class="header-actions">
-        <!-- Wallet Balance Pill -->
-        <div class="active-account-pill" id="walletBalancePill" onclick="openWalletModal()" style="background:rgba(16,185,129,0.12); border-color:rgba(16,185,129,0.35); color:#047857; padding:5px 8px; cursor:pointer;" title="Bot Wallet Balance">
-          <span>💰</span>
-          <span id="walletBalanceText">₹0</span>
-        </div>
         <!-- Account Switcher Dropdown Button -->
         <div class="active-account-pill has-active" id="activeAccountPill" onclick="toggleAccountDropdown(event)">
           <svg class="pill-icon" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
@@ -4662,8 +4657,8 @@ select:focus {
         <span class="sticky-pay-price" id="stickyPayAmount">₹0</span>
       </div>
       <button id="btnStickyPayOrder" class="btn-sticky-order" onclick="handlePlaceOrder()">
-        <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2"><rect x="1" y="4" width="22" height="16" rx="2" ry="2"></rect><line x1="1" y1="10" x2="23" y2="10"></line></svg>
-        <span id="stickyPayBtnText">Add order fee</span>
+        <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2"><polyline points="20 6 9 17 4 12"></polyline></svg>
+        <span id="stickyPayBtnText">Place Order</span>
       </button>
     </div>
 
@@ -4851,46 +4846,6 @@ select:focus {
         </div>
 
         <button class="btn-primary" id="btnSaveManualAddr" onclick="submitAddManual()">Save Address</button>
-      </div>
-    </div>
-
-    <!-- Modal BharatPe Wallet Recharge (Min ₹15 Deposit, ₹3/Order Fee) -->
-    <div class="modal-overlay hidden" id="modalWalletRecharge" onclick="if(event.target===this) closeWalletModal()">
-      <div class="modal-box">
-        <div class="modal-header">
-          <h3>💰 Bot Wallet & Order Fee</h3>
-          <button class="modal-close" onclick="closeWalletModal()">✕</button>
-        </div>
-
-        <div style="display:flex; justify-content:space-between; align-items:center; background:var(--input-bg); border:1px solid var(--border-color); border-radius:12px; padding:12px 14px; margin-bottom:12px;">
-          <div>
-            <div style="font-size:11.5px; color:var(--text-muted); font-weight:600;">Current Balance</div>
-            <div id="modalWalletBal" style="font-size:20px; font-weight:800; color:var(--primary);">₹0</div>
-          </div>
-          <div style="text-align:right; font-size:11.5px; color:var(--text-muted); line-height:1.45;">
-            <div>Order Fee: <strong id="walletOrderFeeLabel" style="color:var(--text-main);">₹3 / order</strong></div>
-            <div>Min Deposit: <strong id="walletMinDepLabel" style="color:#16a34a;">₹15</strong></div>
-          </div>
-        </div>
-
-        <div id="walletAmountStep" style="text-align:center; background:rgba(15, 143, 140,0.08); border:1px solid rgba(15, 143, 140,0.28); border-radius:14px; padding:16px 14px;">
-          <div style="font-size:26px; margin-bottom:6px;">🤖</div>
-          <div style="font-size:14px; font-weight:800; color:var(--text-main); margin-bottom:6px;">Deposit Only via Telegram Bot</div>
-          <div style="font-size:12px; color:var(--text-muted); line-height:1.5; margin-bottom:12px;">
-            Mini App me QR deposit band kar diya gaya hai taaki aapka paisa hamesha aapki real Telegram ID me hi credit ho.<br/>
-            Bot chat me jaakar <strong>👛 Wallet → 💰 DEPOSIT</strong> par tap karein.
-          </div>
-          <button type="button" class="btn-primary" onclick="if(window.Telegram && window.Telegram.WebApp && window.Telegram.WebApp.close){ window.Telegram.WebApp.close(); } else { closeWalletModal(); }">Back to Telegram Bot</button>
-          <div id="walletMinDepPrompt" class="hidden"></div>
-          <input type="number" id="inputRechargeAmount" class="hidden" value="15" />
-        </div>
-
-        <div id="walletQrStep" class="hidden"></div>
-
-        <div id="walletTxnsWrap" style="margin-top:14px; border-top:1px solid var(--border-color); padding-top:10px; max-height:140px; overflow-y:auto;">
-          <div style="font-size:11px; font-weight:800; color:var(--text-muted); margin-bottom:6px;">RECENT TRANSACTIONS</div>
-          <div id="walletTxnsList" style="font-size:12px; color:var(--text-muted);">Loading...</div>
-        </div>
       </div>
     </div>
 

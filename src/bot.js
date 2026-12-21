@@ -169,8 +169,7 @@ const initBot = (webAppUrl) => {
 			const totalAccounts = (accounts || []).length;
 			const totalOrders = Number(wallet?.totalOrders || 0);
 			const balance = Number(wallet?.balance || 0);
-			const orderFee = Number(cfg?.orderFee ?? 3);
-			const welcomeText = `🚀 *WELCOME TO DARK TOING ORDER BOT !*\n\n` + `YOU CAN USE WEB MINI FOR ORDERS.\n\n` + `📊 *STATS*\n` + `• *TOTAL ACCOUNTS* : ${totalAccounts}\n` + `• *TOTAL ORDERS* : ${totalOrders}\n` + `• *BALANCE* : ₹${balance}\n` + `• *ORDER FEES* : ₹${orderFee}`;
+			const welcomeText = `🚀 *WELCOME TO DARK TOING ORDER BOT !*\n\n` + `YOU CAN USE WEB MINI FOR ORDERS.\n\n` + `📊 *STATS*\n` + `• *TOTAL ACCOUNTS* : ${totalAccounts}\n` + `• *TOTAL ORDERS* : ${totalOrders}\n` + `• *ORDER FEES* : FREE 🎉`;
 			const keyboard = [
 				[{
 					text: '🚀 Open Dark Toing',
@@ -186,11 +185,6 @@ const initBot = (webAppUrl) => {
 				}, {
 					text: '⚡ Tools & Claims',
 					callback_data: 'tools_menu',
-					style: 'primary'
-				}, ],
-				[{
-					text: '👛 Wallet',
-					callback_data: 'wallet_home',
 					style: 'primary'
 				}, ],
 				[{
@@ -301,51 +295,25 @@ const initBot = (webAppUrl) => {
 			}
 		};
 		const renderWalletHome = async (chatId, uid, messageId = null) => {
-			const [wallet, txns, cfg] = await Promise.all([
-				WalletRepo.getWallet(uid),
-				WalletRepo.getTransactions(uid, 5),
-				SettingsRepo.get(),
-			]);
-			const balance = Number(wallet?.balance || 0);
-			const totalDeposits = Number(wallet?.totalDeposited || 0);
-			const orderFee = Number(cfg?.orderFee ?? 3);
-			let txnLines = 'NO TRANSACTIONS YET';
-			if (txns && txns.length > 0) {
-				txnLines = txns.map((t) => {
-					const sign = t.type === 'CREDIT' ? '+' : '-';
-					return `• ${sign}₹${t.amount} — ${t.description || t.type}`;
-				}).join('\n');
-			}
-			const text = `👛 *WALLET*\n\n` + `*BALANCE* : ₹${balance}\n` + `*TOTAL DEPOSITS* : ₹${totalDeposits}\n` + `*ORDER FEES* : ₹${orderFee}\n\n` + `*RECENT TRANSACTIONS*\n${txnLines}`;
+			const text = `🎉 *DARK TOING IS 100% FREE!*\n\nKoi order fee ya deposit ki zarurat nahi hai.\nDirect *🚀 Open Dark Toing* par tap karke FREE orders place karein!`;
 			const keyboard = [
 				[{
 					text: '⬅️ BACK',
 					callback_data: 'wallet_back_start',
 					style: 'primary'
 				}, {
-					text: '💰 DEPOSIT',
-					callback_data: 'wallet_deposit',
+					text: '🚀 Open Dark Toing',
+					web_app: {
+						url: getLiveWebAppUrl()
+					},
 					style: 'success'
 				}, ],
 			];
 			await sendOrEdit(chatId, messageId, text, keyboard);
 		};
 		const renderDepositPrompt = async (chatId, uid, messageId = null) => {
-			const cfg = await SettingsRepo.get();
-			const orderFee = Number(cfg?.orderFee ?? 3);
-			const minDeposit = Number(cfg?.minDeposit ?? 15);
-			walletPending.set(uid, {
-				step: 'await_amount'
-			});
-			const text = `💰 *DEPOSIT*\n\n` + `*ORDER FEES* : ₹${orderFee} PER ORDER\n` + `*MINIMUM DEPOSIT* : ₹${minDeposit}\n\n` + `SEND THE AMOUNT YOU WANT TO DEPOSIT :`;
-			const keyboard = [
-				[{
-					text: '⬅️ BACK',
-					callback_data: 'wallet_home',
-					style: 'primary'
-				}],
-			];
-			await sendOrEdit(chatId, messageId, text, keyboard);
+			walletPending.delete(uid);
+			await renderWalletHome(chatId, uid, messageId);
 		};
 		const renderAdminHome = async (chatId, messageId = null) => {
 			const [cfg, summary] = await Promise.all([
@@ -355,7 +323,7 @@ const initBot = (webAppUrl) => {
 			const fjBadge = cfg.forceJoinEnabled ? '🟢 ON' : '🔴 OFF';
 			const fjBtnStyle = cfg.forceJoinEnabled ? 'success' : 'danger';
 			const chText = cfg.forceJoinChannel || 'Not Set';
-			const text = `👑 *DARK TOING — ADMIN PANEL*\n\n` + `👥 *Total Users:* ${summary.totalUsers}\n` + `💰 *Total Wallet Balance:* ₹${summary.totalBalance}\n` + `📦 *Total Orders:* ${summary.totalOrders}\n\n` + `⚙️ *Order Fee:* ₹${cfg.orderFee}  |  *Min Deposit:* ₹${cfg.minDeposit}\n` + `📢 *Force Join:* ${fjBadge} (\`${chText}\`)`;
+			const text = `👑 *DARK TOING — ADMIN PANEL*\n\n` + `👥 *Total Users:* ${summary.totalUsers}\n` + `📦 *Total Orders:* ${summary.totalOrders}\n\n` + `🎉 *Mode:* 100% Free (No Order Fee / No Deposit)\n` + `📢 *Force Join:* ${fjBadge} (\`${chText}\`)`;
 			const keyboard = [
 				[{
 					text: '📢 Channel Setup',
@@ -367,24 +335,6 @@ const initBot = (webAppUrl) => {
 					style: fjBtnStyle
 				}, ],
 				[{
-					text: '➕ Add Wallet ₹',
-					callback_data: 'adm_wallet_add',
-					style: 'success'
-				}, {
-					text: '➖ Deduct Wallet ₹',
-					callback_data: 'adm_wallet_ded',
-					style: 'danger'
-				}, ],
-				[{
-					text: '🎁 Mass Credit (All Users)',
-					callback_data: 'adm_mass_credit',
-					style: 'success'
-				}, ],
-				[{
-					text: '⚙️ Fee & Min Deposit',
-					callback_data: 'adm_fees',
-					style: 'primary'
-				}, {
 					text: '👥 Users Status',
 					callback_data: 'adm_users_1',
 					style: 'primary'
@@ -1165,14 +1115,17 @@ const initBot = (webAppUrl) => {
 					await renderWalletHome(chatId, uid, null);
 				} else if (data.startsWith('dep_chk_')) {
 					const depId = data.slice('dep_chk_'.length);
-					const session = botDeposits.get(depId);
+					botDeposits.delete(depId);
+					if (ctx.answerCallbackQuery) {
+						await ctx.answerCallbackQuery({
+							text: '🎉 Dark Toing is 100% free — no deposit needed!',
+							show_alert: true
+						}).catch(() => {});
+					}
+					return;
+				} else if (false) {
+					const session = null;
 					if (!session) {
-						if (ctx.answerCallbackQuery) {
-							await ctx.answerCallbackQuery({
-								text: '❌ Deposit session expired. Generate a new QR.',
-								show_alert: true
-							}).catch(() => {});
-						}
 						return;
 					}
 					const bpRes = await BharatPeService.fetchTransactions(2);
@@ -1989,62 +1942,8 @@ const initBot = (webAppUrl) => {
 			if (!text) return;
 			const wPending = walletPending.get(uid);
 			if (wPending && wPending.step === 'await_amount') {
-				try {
-					const cfg = await SettingsRepo.get();
-					const minDeposit = Number(cfg?.minDeposit ?? 15);
-					const amt = Math.round(Number(text));
-					if (!amt || isNaN(amt) || amt < minDeposit) {
-						await tgApi('sendMessage', {
-							chat_id: chatId,
-							text: `❌ Minimum deposit is ₹${minDeposit}. Please send a valid amount (e.g. ${minDeposit}).`,
-						});
-						return;
-					}
-					walletPending.delete(uid);
-					const depId = 'DEP' + Date.now() + Math.random().toString(16).slice(2, 8).toUpperCase();
-					const {
-						upiUri,
-						qrUrl
-					} = BharatPeService.buildUpiPayment(amt, depId);
-					if (!upiUri || !qrUrl) {
-						await tgApi('sendMessage', {
-							chat_id: chatId,
-							text: '❌ BharatPe UPI ID is not configured on server.'
-						});
-						return;
-					}
-					botDeposits.set(depId, {
-						uid,
-						chatId,
-						amount: amt,
-						createdAt: Date.now()
-					});
-					await tgApi('sendPhoto', {
-						chat_id: chatId,
-						photo: qrUrl,
-						caption: `<b>PAY ₹${amt}</b>\n<code>${depId}</code>\nPAY WITH ANY UPI APP, THEN TAP CHECK PAYMENT.`,
-						parse_mode: 'HTML',
-						reply_markup: {
-							inline_keyboard: [
-								[{
-									text: '✅ CHECK PAYMENT',
-									callback_data: `dep_chk_${depId}`,
-									style: 'success'
-								}, {
-									text: '❌ CANCEL',
-									callback_data: `dep_can_${depId}`,
-									style: 'danger'
-								}, ],
-							],
-						},
-					});
-				} catch (err) {
-					console.error('[Telegram Bot Deposit Error]:', err.message);
-					await tgApi('sendMessage', {
-						chat_id: chatId,
-						text: '❌ Failed to generate deposit QR. Please try again.'
-					}).catch(() => {});
-				}
+				walletPending.delete(uid);
+				await renderWalletHome(chatId, uid, null);
 				return;
 			}
 			if (!isAdminUser(uid)) return;

@@ -102,11 +102,9 @@ async function sendOrderPlacedTelegram(tgUserId, orderId, activeAccount = null, 
 		if (couponDisc > 0) billLines.push(`• ᴄᴏᴜᴘᴏɴ ᴅɪꜱᴄᴏᴜɴᴛ: −${couponDisc.toFixed(2)}`);
 		billLines.push(`• ɢᴏᴠᴇʀɴᴍᴇɴᴛ ᴛᴀxᴇꜱ: ${taxes}`);
 		billLines.push(`• ᴛᴏ ᴘᴀʏ: ${total}`);
-		const cfg = await SettingsRepo.get();
-		const orderFee = Number(cfg?.orderFee ?? 3);
 		const lines = [`✅ ʏᴏᴜʀ ᴏʀᴅᴇʀ ɪꜱ ᴘʟᴀᴄᴇᴅ!`, ``,
 			accountPhone ? `📱 ᴀᴄᴄᴏᴜɴᴛ: ${accountPhone}` : null, `🗑 ᴀᴅᴅʀᴇꜱꜱ ᴅᴇʟᴇᴛᴇᴅ: ${addressDeleted ? 'ʏᴇꜱ' : 'ɴᴏ'}`, ``,
-			restaurantName ? `🍽 ${toSmallCaps(restaurantName)}` : null, `🆔 ᴏʀᴅᴇʀ ɪᴅ: ${orderId}`, `💳 ᴘᴀʏᴍᴇɴᴛ: ${payText}`, `📍 ꜱᴛᴀᴛᴜꜱ: ${statusText}`, `💰 ᴏʀᴅᴇʀ ꜰᴇᴇꜱ: ${orderFee} Rs`, `🔗 ᴛʀᴀᴄᴋɪɴɢ: ${trackUrl}`,
+			restaurantName ? `🍽 ${toSmallCaps(restaurantName)}` : null, `🆔 ᴏʀᴅᴇʀ ɪᴅ: ${orderId}`, `💳 ᴘᴀʏᴍᴇɴᴛ: ${payText}`, `📍 ꜱᴛᴀᴛᴜꜱ: ${statusText}`, `🔗 ᴛʀᴀᴄᴋɪɴɢ: ${trackUrl}`,
 			itemLines ? `ɪᴛᴇᴍꜱ\n${itemLines}` : null, ``, `ʙɪʟʟ ᴅᴇᴛᴀɪʟꜱ`,
 			billLines.join('\n'), ``, `📍 ᴅᴇʟɪᴠᴇʀʏ ᴀᴅᴅʀᴇꜱꜱ`,
 			addrStr ? `• ᴀᴅᴅʀᴇꜱꜱ: ${addrStr}` : null,
@@ -2067,20 +2065,7 @@ router.post('/orders/place', async (req, res) => {
 				error: 'Please select a delivery address first.',
 			});
 		}
-		// Pre-check wallet balance (actual deduction happens ONLY after payment confirmation!)
-		const cfg = await SettingsRepo.get();
-		const currentFee = cfg.orderFee;
-		const currentMinDep = cfg.minDeposit;
-		if (currentFee > 0) {
-			const wallet = await WalletRepo.getWallet(tgUserId);
-			if (Number(wallet?.balance || 0) < currentFee) {
-				return res.status(402).json({
-					success: false,
-					code: 'INSUFFICIENT_WALLET_BALANCE',
-					error: `₹${currentFee} order fee required! Minimum ₹${currentMinDep} deposit needed in your wallet.`,
-				});
-			}
-		}
+		// Orders are completely free — no order fee or wallet deposit required.
 		const lat = Number(reqLat || selected.lat || 25.6074);
 		const lng = Number(reqLng || selected.lng || 85.1587);
 		let addressId = String(selected.id || active?.selectedAddressId || '');
@@ -2277,7 +2262,6 @@ router.post('/orders/place', async (req, res) => {
 			newOrder.order_status = 'CONFIRMED';
 			if (!chargedOrderIds.has(newOrder.order_id)) {
 				chargedOrderIds.add(newOrder.order_id);
-				await WalletRepo.deductOrderFee(tgUserId, currentFee, newOrder.order_id);
 			}
 			let addressDeleted = false;
 			if (newOrder.swiggy_address_id && !String(newOrder.swiggy_address_id).startsWith('addr_')) {
@@ -2322,8 +2306,6 @@ router.post('/orders/confirm', async (req, res) => {
 		if (result.success) {
 			if (!chargedOrderIds.has(String(orderId))) {
 				chargedOrderIds.add(String(orderId));
-				const cfg = await SettingsRepo.get();
-				await WalletRepo.deductOrderFee(tgUserId, cfg.orderFee, String(orderId));
 			}
 			const ord = getUserPlacedOrders(tgUserId).find((o) => String(o.order_id) === String(orderId));
 			if (ord) {
@@ -2639,16 +2621,16 @@ router.post('/admin/wallet/mass-credit', async (req, res) => {
 	}
 });
 router.post('/wallet/recharge/init', async (req, res) => {
-	return res.status(403).json({
+	return res.status(410).json({
 		success: false,
-		error: 'Wallet deposits are only accepted via Telegram Bot. Please open the bot and tap 👛 Wallet → 💰 DEPOSIT.',
+		error: 'Dark Toing is completely free — no deposit is required.',
 	});
 });
 router.post('/wallet/recharge/verify', async (req, res) => {
-	return res.status(403).json({
+	return res.status(410).json({
 		success: false,
 		verified: false,
-		error: 'Wallet deposits are only accepted via Telegram Bot. Please open the bot and tap 👛 Wallet → 💰 DEPOSIT.',
+		error: 'Dark Toing is completely free — no deposit is required.',
 	});
 });
 // Safe external-browser UPI launcher for Telegram Mini App WebView
