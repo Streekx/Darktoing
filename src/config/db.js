@@ -1,35 +1,40 @@
-const mongoose = require('mongoose');
-
-mongoose.set('bufferCommands', false);
+const {
+  getSupabase,
+  isSupabaseConfigured,
+  isTableMissingError,
+  warnMissingTableOnce,
+} = require('./supabase');
 
 let isConnected = false;
 
 const connectDB = async () => {
-  const uri = String(process.env.MONGODB_URI || '').trim().replace(/^['"]|['"]$/g, '').trim();
-
-  if (!uri) {
-    console.log('[MongoDB] Notice: MONGODB_URI is not set in .env. Running with local fallback in-memory cache.');
-    return false;
-  }
-
-  const isPlaceholder =
-    /<username>|<password>|cluster0\.mongodb\.net/i.test(uri) ||
-    !/^mongodb(\+srv)?:\/\//i.test(uri);
-
-  if (isPlaceholder) {
-    console.log('[MongoDB] Notice: MONGODB_URI appears to be a placeholder or invalid URI. Running with local fallback in-memory cache.');
+  if (!isSupabaseConfigured()) {
+    console.log(
+      '[Supabase] Notice: SUPABASE_URL or SUPABASE_SECRET_KEY is not set in .env. Running with local in-memory fallback.'
+    );
+    isConnected = false;
     return false;
   }
 
   try {
-    const conn = await mongoose.connect(uri, {
-      serverSelectionTimeoutMS: 5000,
-    });
+    const supabase = getSupabase();
+    if (!supabase) return false;
+    const { error } = await supabase.from('settings').select('key').limit(1);
+    if (error) {
+      if (isTableMissingError(error)) {
+        warnMissingTableOnce(error);
+      } else {
+        console.warn(`[Supabase] Check warning (${error.message}).`);
+      }
+      isConnected = false;
+      return false;
+    }
     isConnected = true;
-    console.log(`[MongoDB] Atlas Connected: ${conn.connection.host}`);
+    console.log('[Supabase] Connected successfully!');
     return true;
-  } catch (error) {
-    console.warn(`[MongoDB] Unavailable (${error.message}). Running with local fallback in-memory cache.`);
+  } catch (err) {
+    console.warn(`[Supabase] Connection error (${err?.message || err}). Using in-memory fallback.`);
+    isConnected = false;
     return false;
   }
 };
@@ -37,4 +42,3 @@ const connectDB = async () => {
 const getStatus = () => isConnected;
 
 module.exports = { connectDB, getStatus };
-

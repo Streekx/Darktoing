@@ -76,11 +76,11 @@ app.use('/api', apiRoutes);
 app.use((err, req, res, next) => {
   if (
     err &&
-    (err.name === 'MongooseError' ||
-      err.name === 'MongoNetworkError' ||
-      (err.message && err.message.includes('buffering timed out')))
+    (err.code === '42P01' ||
+      err.code === 'PGRST205' ||
+      (err.message && /supabase|fetch failed/i.test(err.message)))
   ) {
-    console.warn('[AI Studio] Database offline — returning mock empty response');
+    console.warn('[Supabase] Database unavailable — returning fallback response');
     if (req.method === 'GET') {
       return res.json(req.path.endsWith('s') || req.path.endsWith('s/') ? [] : {});
     }
@@ -105,13 +105,27 @@ const startServer = async () => {
     console.log(`===============================================`);
   });
 
-  // Connect MongoDB Atlas asynchronously
-  connectDB().catch((err) => {
-    console.log('[MongoDB] Running with local fallback.');
+  // Verify Supabase connection asynchronously
+  connectDB().catch(() => {
+    console.log('[Supabase] Running with local fallback.');
   });
 
   // Initialize Telegram Bot
   initBot(WEBAPP_URL);
+
+  // Optional lightweight keep-alive ping for Render free tier (only runs on HTTPS public URL)
+  const keepAliveBase = String(process.env.KEEP_ALIVE_URL || process.env.RENDER_EXTERNAL_URL || '').trim().replace(/\/+$/, '');
+  if (keepAliveBase.startsWith('https://')) {
+    const healthUrl = `${keepAliveBase}/health`;
+    const ping = () => {
+      fetch(healthUrl, { method: 'GET' })
+        .then(() => {})
+        .catch(() => {});
+    };
+    const timer = setInterval(ping, 10 * 60 * 1000);
+    if (typeof timer.unref === 'function') timer.unref();
+    console.log(`[Keep-Alive] Scheduled /health ping every 10 min -> ${healthUrl}`);
+  }
 };
 
 startServer();

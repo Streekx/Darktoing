@@ -2841,6 +2841,14 @@ router.post('/verify/device', async (req, res) => {
 
 		const tgUserId = auth.tgUserId;
 		const clientIp = extractClientIp(req);
+		if (!clientIp || clientIp === 'unknown') {
+			return res.status(400).json({
+				success: false,
+				verified: false,
+				reason: 'INVALID_IP',
+				error: 'Could not detect a valid IP address. Please disable VPN/proxy and retry.',
+			});
+		}
 		const deviceHash = hashIdentifier(`dev:${rawDeviceHash}`);
 		const ipHash = hashIdentifier(`ip:${clientIp}`);
 		const userAgent = String(req.headers['user-agent'] || '').slice(0, 300);
@@ -2857,12 +2865,12 @@ router.post('/verify/device', async (req, res) => {
 			if (failInfo?.failed && failInfo.referrerId) {
 				sendVerifyBotMessage(
 					failInfo.referrerId,
-					'⚠️ <b>Referral Verification Failed</b>\n\nAapke link se join kiye user ka IP/Device verification fail ho gaya (duplicate device ya IP).\nIs refer par koi credit add nahi kiya gaya.'
+					'⚠️ <b>Referral Verification Failed</b>\n\nAapke link se join kiye user ka IP/Device verification fail ho gaya (multi-account / duplicate device ya IP).\nIs refer par koi credit nahi diya jayega.'
 				);
 			}
 			const errorMsg = result.reason === 'DUPLICATE_DEVICE'
-				? 'This device is already registered with another Dark Toing account. Only 1 account per device is allowed.'
-				: 'This IP address is already registered with another Dark Toing account. Please switch network and try again.';
+				? 'This device is already registered with another Dark Toing account. Only 1 account per device is allowed (no multi-refer).'
+				: 'This IP address is already registered with another Dark Toing account. Only 1 account per IP is allowed (no multi-refer).';
 
 			return res.status(409).json({
 				success: false,
@@ -2879,7 +2887,7 @@ router.post('/verify/device', async (req, res) => {
 				referralCredited = true;
 				sendVerifyBotMessage(
 					refRes.referrerId,
-					`🎉 <b>VERIFIED REFERRAL!</b>\n\nAapke link se join kiye user ne IP &amp; Device verification complete kar liya!\n\n• <b>Reward Points:</b> +1 (Available: ${refRes.availablePoints})\n• <b>Bulk Login Bonus:</b> +${refRes.bonusAdded} JSON (Total: +${refRes.totalBonus})\n• <b>Total Verified Refers:</b> ${refRes.referCount}\n\nGift Claim karne ke liye <b>Refer &amp; Earn → Claim Rewards</b> open karein.`
+					`🎉 <b>VERIFIED REFERRAL!</b>\n\nAapke link se join kiye user ne IP &amp; Device verification complete kar liya!\n\n• <b>Reward Points:</b> +1 (Available: ${refRes.availablePoints})\n• <b>Total Verified Refers:</b> ${refRes.referCount}\n\nReward claim karne ke liye <b>Refer &amp; Earn → Claim Rewards</b> open karein.`
 				);
 			}
 

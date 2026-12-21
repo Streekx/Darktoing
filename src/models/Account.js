@@ -1,132 +1,44 @@
-const mongoose = require('mongoose');
+const {
+  getSupabase,
+  isSupabaseConfigured,
+  isTableMissingError,
+  warnMissingTableOnce,
+} = require('../config/supabase');
 
-const accountSchema = new mongoose.Schema(
-  {
-    telegramUserId: {
-      type: String,
-      required: true,
-      index: true,
-      default: 'default',
-      trim: true,
-    },
-    phone: {
-      type: String,
-      required: true,
-      trim: true,
-    },
-    tid: {
-      type: String,
-      default: '',
-    },
-    token: {
-      type: String,
-      default: '',
-    },
-    userId: {
-      type: String,
-      default: '',
-    },
-    userName: {
-      type: String,
-      default: 'Toing User',
-    },
-    email: {
-      type: String,
-      default: '',
-    },
-    isActive: {
-      type: Boolean,
-      default: false,
-    },
-    isUsed: {
-      type: Boolean,
-      default: false,
-    },
-    claimedReferral: {
-      type: Boolean,
-      default: false,
-    },
-    addresses: {
-      type: Array,
-      default: [],
-    },
-    selectedAddressId: {
-      type: String,
-      default: '',
-    },
-    rawSession: {
-      type: Object,
-      default: {},
-    },
-    lastLogin: {
-      type: Date,
-      default: Date.now,
-    },
-  },
-  {
-    timestamps: true,
-  }
-);
-
-accountSchema.index({ telegramUserId: 1, phone: 1 }, { unique: true });
-
-let MongooseAccountModel;
-try {
-  MongooseAccountModel = mongoose.model('Account', accountSchema);
-} catch (e) {
-  MongooseAccountModel = mongoose.models.Account;
-}
-
-// Drop legacy global unique phone index if it exists so multiple Telegram users can add accounts independently
-if (mongoose.connection.readyState === 1 && MongooseAccountModel && MongooseAccountModel.collection) {
-  MongooseAccountModel.collection.dropIndex('phone_1').catch(() => {});
-}
-
-// Persistent per-user saved addresses (survives account logout / deletion, subject to 2-hour cleanup)
-const userAddressSchema = new mongoose.Schema(
-  {
-    telegramUserId: {
-      type: String,
-      required: true,
-      unique: true,
-      index: true,
-      trim: true,
-    },
-    addresses: {
-      type: Array,
-      default: [],
-    },
-    selectedAddressId: {
-      type: String,
-      default: '',
-    },
-  },
-  {
-    timestamps: true,
-  }
-);
-
-let MongooseUserAddressModel;
-try {
-  MongooseUserAddressModel = mongoose.model('UserAddress', userAddressSchema);
-} catch (e) {
-  MongooseUserAddressModel = mongoose.models.UserAddress;
-}
-
-// In-memory cache only if MongoDB is still connecting (zero disk files)
 const memAccounts = new Map();
 const memUserAddresses = new Map();
 
+const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const normTgId = (tgUserId) => String(tgUserId || 'default').trim() || 'default';
 
-const addrDedupKey = (a) => {
-  if (!a) return '';
-  if (a.id) return `id:${String(a.id)}`;
-  const lat = a.lat ? Number(a.lat).toFixed(4) : '';
-  const lng = a.lng ? Number(a.lng).toFixed(4) : '';
-  const line = String(a.address_line1 || a.address || '').trim().toLowerCase();
-  return `loc:${lat},${lng},${line}`;
-};
+function getClient() {
+  if (!isSupabaseConfigured()) return null;
+  return getSupabase();
+}
+
+function formatAccount(row) {
+  if (!row) return null;
+  return {
+    _id: String(row.id ?? row._id ?? ''),
+    id: String(row.id ?? row._id ?? ''),
+    telegramUserId: String(row.telegram_user_id ?? row.telegramUserId ?? 'default'),
+    phone: String(row.phone || ''),
+    tid: String(row.tid || ''),
+    token: String(row.token || ''),
+    userId: String(row.user_id ?? row.userId ?? ''),
+    userName: String(row.user_name ?? row.userName ?? 'Toing User'),
+    email: String(row.email || ''),
+    isActive: Boolean(row.is_active ?? row.isActive),
+    isUsed: Boolean(row.is_used ?? row.isUsed),
+    claimedReferral: Boolean(row.claimed_referral ?? row.claimedReferral),
+    addresses: Array.isArray(row.addresses) ? row.addresses : [],
+    selectedAddressId: String(row.selected_address_id ?? row.selectedAddressId ?? ''),
+    rawSession: row.raw_session && typeof row.raw_session === 'object' ? row.raw_session : (row.rawSession || {}),
+    lastLogin: row.last_login || row.lastLogin || new Date().toISOString(),
+    createdAt: row.created_at || row.createdAt || new Date().toISOString(),
+    updatedAt: row.updated_at || row.updatedAt || new Date().toISOString(),
+  };
+}
 
 const mergeAddressLists = (primary = [], secondary = []) => {
   const out = [];
@@ -150,23 +62,63 @@ const mergeAddressLists = (primary = [], secondary = []) => {
   return out;
 };
 
+async function findSupabaseAccountById(sb, id, tgUserId = null) {
+  const key = String(id || '').trim();
+  if (!key) return null;
+  let query = sb.from('accounts').select('*');
+  if (UUID_RE.test(key)) {
+    query = query.eq('id', key);
+  } else {
+    query = query.eq('phone', key);
+  }
+  if (tgUserId) query = query.eq('telegram_user_id', normTgId(tgUserId));
+  const { data, error } = await query.limit(1).maybeSingle();
+  if (error) {
+    if (isTableMissingError(error)) warnMissingTableOnce(error);
+    return null;
+  }
+  return data;
+}
+
 const AccountRepo = {
   async getAll(tgUserId = 'default') {
     const uid = normTgId(tgUserId);
-    if (mongoose.connection.readyState === 1) {
-      return await MongooseAccountModel.find({ telegramUserId: uid }).sort({ updatedAt: -1 });
+    const sb = getClient();
+    if (sb) {
+      const { data, error } = await sb
+        .from('accounts')
+        .select('*')
+        .eq('telegram_user_id', uid)
+        .order('updated_at', { ascending: false });
+      if (!error) return (data || []).map(formatAccount);
+      if (isTableMissingError(error)) warnMissingTableOnce(error);
     }
     return Array.from(memAccounts.values()).filter((a) => normTgId(a.telegramUserId) === uid);
   },
 
   async getActive(tgUserId = 'default') {
     const uid = normTgId(tgUserId);
-    if (mongoose.connection.readyState === 1) {
-      let active = await MongooseAccountModel.findOne({ telegramUserId: uid, isActive: true });
-      if (!active) {
-        active = await MongooseAccountModel.findOne({ telegramUserId: uid }).sort({ updatedAt: -1 });
+    const sb = getClient();
+    if (sb) {
+      const { data: active, error } = await sb
+        .from('accounts')
+        .select('*')
+        .eq('telegram_user_id', uid)
+        .eq('is_active', true)
+        .limit(1)
+        .maybeSingle();
+      if (!error) {
+        if (active) return formatAccount(active);
+        const { data: latest } = await sb
+          .from('accounts')
+          .select('*')
+          .eq('telegram_user_id', uid)
+          .order('updated_at', { ascending: false })
+          .limit(1)
+          .maybeSingle();
+        return formatAccount(latest);
       }
-      return active;
+      if (isTableMissingError(error)) warnMissingTableOnce(error);
     }
     const list = Array.from(memAccounts.values()).filter((a) => normTgId(a.telegramUserId) === uid);
     return list.find((a) => a.isActive) || list[0] || null;
@@ -174,16 +126,26 @@ const AccountRepo = {
 
   async findByPhone(phone, tgUserId = 'default') {
     const uid = normTgId(tgUserId);
-    if (mongoose.connection.readyState === 1) {
-      return await MongooseAccountModel.findOne({ telegramUserId: uid, phone });
+    const sb = getClient();
+    if (sb) {
+      const { data, error } = await sb
+        .from('accounts')
+        .select('*')
+        .eq('telegram_user_id', uid)
+        .eq('phone', String(phone || ''))
+        .maybeSingle();
+      if (!error) return formatAccount(data);
+      if (isTableMissingError(error)) warnMissingTableOnce(error);
     }
     return memAccounts.get(`${uid}:${phone}`) || null;
   },
 
   async findById(id, tgUserId = 'default') {
     const uid = normTgId(tgUserId);
-    if (mongoose.connection.readyState === 1) {
-      return await MongooseAccountModel.findOne({ _id: id, telegramUserId: uid });
+    const sb = getClient();
+    if (sb) {
+      const row = await findSupabaseAccountById(sb, id, uid);
+      if (row) return formatAccount(row);
     }
     for (const acc of memAccounts.values()) {
       if (normTgId(acc.telegramUserId) === uid && (acc._id === id || acc.phone === id)) return acc;
@@ -194,17 +156,37 @@ const AccountRepo = {
   async saveOrUpdate(accountData) {
     const uid = normTgId(accountData.telegramUserId);
     const payload = { ...accountData, telegramUserId: uid };
-    if (mongoose.connection.readyState === 1) {
+    const sb = getClient();
+    if (sb) {
       if (payload.isActive) {
-        await MongooseAccountModel.updateMany({ telegramUserId: uid }, { isActive: false });
+        await sb.from('accounts').update({ is_active: false }).eq('telegram_user_id', uid);
       }
-      const existing = await MongooseAccountModel.findOne({ telegramUserId: uid, phone: payload.phone });
-      if (existing) {
-        Object.assign(existing, payload);
-        existing.lastLogin = new Date();
-        return await existing.save();
-      }
-      return await MongooseAccountModel.create(payload);
+      const existing = await this.findByPhone(payload.phone, uid);
+      const nowIso = new Date().toISOString();
+      const row = {
+        telegram_user_id: uid,
+        phone: String(payload.phone || ''),
+        tid: payload.tid !== undefined ? String(payload.tid || '') : (existing?.tid || ''),
+        token: payload.token !== undefined ? String(payload.token || '') : (existing?.token || ''),
+        user_id: payload.userId !== undefined ? String(payload.userId || '') : (existing?.userId || ''),
+        user_name: payload.userName !== undefined ? String(payload.userName || 'Toing User') : (existing?.userName || 'Toing User'),
+        email: payload.email !== undefined ? String(payload.email || '') : (existing?.email || ''),
+        is_active: payload.isActive !== undefined ? Boolean(payload.isActive) : Boolean(existing?.isActive),
+        is_used: payload.isUsed !== undefined ? Boolean(payload.isUsed) : Boolean(existing?.isUsed),
+        claimed_referral: payload.claimedReferral !== undefined ? Boolean(payload.claimedReferral) : Boolean(existing?.claimedReferral),
+        addresses: Array.isArray(payload.addresses) ? payload.addresses : (existing?.addresses || []),
+        selected_address_id: payload.selectedAddressId !== undefined ? String(payload.selectedAddressId || '') : (existing?.selectedAddressId || ''),
+        raw_session: payload.rawSession && typeof payload.rawSession === 'object' ? payload.rawSession : (existing?.rawSession || {}),
+        last_login: nowIso,
+        updated_at: nowIso,
+      };
+      const { data, error } = await sb
+        .from('accounts')
+        .upsert(row, { onConflict: 'telegram_user_id,phone' })
+        .select('*')
+        .single();
+      if (!error) return formatAccount(data);
+      if (isTableMissingError(error)) warnMissingTableOnce(error);
     }
 
     if (payload.isActive) {
@@ -213,7 +195,7 @@ const AccountRepo = {
       }
     }
     const saved = {
-      _id: 'acc_' + Date.now(),
+      _id: 'acc_' + Date.now() + '_' + Math.random().toString(16).slice(2, 6),
       ...payload,
       updatedAt: new Date().toISOString(),
     };
@@ -223,16 +205,20 @@ const AccountRepo = {
 
   async setActive(id, tgUserId = 'default') {
     const uid = normTgId(tgUserId);
-    if (mongoose.connection.readyState === 1) {
-      await MongooseAccountModel.updateMany({ telegramUserId: uid }, { isActive: false });
-      const acc = await MongooseAccountModel.findOne({ _id: id, telegramUserId: uid });
-      if (acc) {
-        acc.isActive = true;
-        await acc.save();
+    const sb = getClient();
+    if (sb) {
+      const target = await findSupabaseAccountById(sb, id, uid);
+      if (target) {
+        await sb.from('accounts').update({ is_active: false }).eq('telegram_user_id', uid);
+        const { data } = await sb
+          .from('accounts')
+          .update({ is_active: true, updated_at: new Date().toISOString() })
+          .eq('id', target.id)
+          .select('*')
+          .single();
+        return formatAccount(data);
       }
-      return acc;
     }
-
     let target = null;
     for (const a of memAccounts.values()) {
       if (normTgId(a.telegramUserId) !== uid) continue;
@@ -248,11 +234,13 @@ const AccountRepo = {
 
   async delete(id, tgUserId = 'default') {
     const uid = normTgId(tgUserId);
-    if (mongoose.connection.readyState === 1) {
-      const existing = await MongooseAccountModel.findOne({ _id: id, telegramUserId: uid });
+    const sb = getClient();
+    if (sb) {
+      const existing = await findSupabaseAccountById(sb, id, uid);
       if (existing) {
-        await this.preserveAccountAddresses(existing, uid);
-        return await MongooseAccountModel.findOneAndDelete({ _id: id, telegramUserId: uid });
+        await this.preserveAccountAddresses(formatAccount(existing), uid);
+        const { data } = await sb.from('accounts').delete().eq('id', existing.id).select('*').maybeSingle();
+        return formatAccount(data);
       }
       return null;
     }
@@ -268,11 +256,17 @@ const AccountRepo = {
 
   async toggleUsed(id, tgUserId = 'default') {
     const uid = normTgId(tgUserId);
-    if (mongoose.connection.readyState === 1) {
-      const acc = await MongooseAccountModel.findOne({ _id: id, telegramUserId: uid });
-      if (acc) {
-        acc.isUsed = !acc.isUsed;
-        return await acc.save();
+    const sb = getClient();
+    if (sb) {
+      const existing = await findSupabaseAccountById(sb, id, uid);
+      if (existing) {
+        const { data } = await sb
+          .from('accounts')
+          .update({ is_used: !existing.is_used, updated_at: new Date().toISOString() })
+          .eq('id', existing.id)
+          .select('*')
+          .single();
+        return formatAccount(data);
       }
       return null;
     }
@@ -287,12 +281,15 @@ const AccountRepo = {
 
   async deleteAll(tgUserId = 'default') {
     const uid = normTgId(tgUserId);
-    if (mongoose.connection.readyState === 1) {
-      const accs = await MongooseAccountModel.find({ telegramUserId: uid });
+    const sb = getClient();
+    if (sb) {
+      const accs = await this.getAll(uid);
       for (const acc of accs) {
         await this.preserveAccountAddresses(acc, uid);
       }
-      return await MongooseAccountModel.deleteMany({ telegramUserId: uid });
+      const { error } = await sb.from('accounts').delete().eq('telegram_user_id', uid);
+      if (!error) return true;
+      if (isTableMissingError(error)) warnMissingTableOnce(error);
     }
     for (const [key, acc] of memAccounts.entries()) {
       if (normTgId(acc.telegramUserId) === uid) {
@@ -307,12 +304,19 @@ const AccountRepo = {
     const uid = normTgId(tgUserId);
     const idList = Array.isArray(ids) ? ids.map(String).filter(Boolean) : [];
     if (!idList.length) return 0;
-    if (mongoose.connection.readyState === 1) {
-      const res = await MongooseAccountModel.updateMany(
-        { _id: { $in: idList }, telegramUserId: uid },
-        { $set: { isUsed: Boolean(isUsed) } }
-      );
-      return res.modifiedCount ?? res.nModified ?? 0;
+    const sb = getClient();
+    if (sb) {
+      const uuids = idList.filter((x) => UUID_RE.test(x));
+      if (uuids.length > 0) {
+        const { data, error } = await sb
+          .from('accounts')
+          .update({ is_used: Boolean(isUsed), updated_at: new Date().toISOString() })
+          .eq('telegram_user_id', uid)
+          .in('id', uuids)
+          .select('id');
+        if (!error) return (data || []).length;
+        if (isTableMissingError(error)) warnMissingTableOnce(error);
+      }
     }
     let count = 0;
     for (const acc of memAccounts.values()) {
@@ -328,13 +332,27 @@ const AccountRepo = {
     const uid = normTgId(tgUserId);
     const idList = Array.isArray(ids) ? ids.map(String).filter(Boolean) : [];
     if (!idList.length) return 0;
-    if (mongoose.connection.readyState === 1) {
-      const existing = await MongooseAccountModel.find({ _id: { $in: idList }, telegramUserId: uid });
-      for (const acc of existing) {
-        await this.preserveAccountAddresses(acc, uid);
+    const sb = getClient();
+    if (sb) {
+      const uuids = idList.filter((x) => UUID_RE.test(x));
+      if (uuids.length > 0) {
+        const { data: existing } = await sb
+          .from('accounts')
+          .select('*')
+          .eq('telegram_user_id', uid)
+          .in('id', uuids);
+        for (const row of existing || []) {
+          await this.preserveAccountAddresses(formatAccount(row), uid);
+        }
+        const { data: deleted, error } = await sb
+          .from('accounts')
+          .delete()
+          .eq('telegram_user_id', uid)
+          .in('id', uuids)
+          .select('id');
+        if (!error) return (deleted || []).length;
+        if (isTableMissingError(error)) warnMissingTableOnce(error);
       }
-      const res = await MongooseAccountModel.deleteMany({ _id: { $in: idList }, telegramUserId: uid });
-      return res.deletedCount || 0;
     }
     let count = 0;
     for (const [key, acc] of memAccounts.entries()) {
@@ -351,12 +369,21 @@ const AccountRepo = {
     const uid = normTgId(tgUserId);
     const idList = Array.isArray(ids) ? ids.map(String).filter(Boolean) : [];
     if (!idList.length) return 0;
-    if (mongoose.connection.readyState === 1) {
-      const res = await MongooseAccountModel.updateMany(
-        { _id: { $in: idList }, telegramUserId: uid },
-        { $set: { addresses: [], selectedAddressId: '', 'rawSession.addressesCleared': true } }
-      );
-      return res.modifiedCount ?? res.nModified ?? 0;
+    const sb = getClient();
+    if (sb) {
+      const uuids = idList.filter((x) => UUID_RE.test(x));
+      let count = 0;
+      for (const id of uuids) {
+        const row = await findSupabaseAccountById(sb, id, uid);
+        if (!row) continue;
+        const nextRaw = { ...(row.raw_session || {}), addressesCleared: true };
+        await sb
+          .from('accounts')
+          .update({ addresses: [], selected_address_id: '', raw_session: nextRaw, updated_at: new Date().toISOString() })
+          .eq('id', row.id);
+        count++;
+      }
+      if (uuids.length > 0) return count;
     }
     let count = 0;
     for (const acc of memAccounts.values()) {
@@ -372,15 +399,19 @@ const AccountRepo = {
 
   async addAddress(accountId, addressObj) {
     if (addressObj && !addressObj.addedAt) addressObj.addedAt = Date.now();
-    if (mongoose.connection.readyState === 1) {
-      const acc = await MongooseAccountModel.findById(accountId);
-      if (acc) {
-        acc.addresses.push(addressObj);
-        if (!acc.selectedAddressId) {
-          acc.selectedAddressId = addressObj.id;
-        }
-        await acc.save();
-        return acc;
+    const sb = getClient();
+    if (sb) {
+      const row = await findSupabaseAccountById(sb, accountId);
+      if (row) {
+        const addresses = [...(Array.isArray(row.addresses) ? row.addresses : []), addressObj];
+        const sel = row.selected_address_id || addressObj.id || '';
+        const { data } = await sb
+          .from('accounts')
+          .update({ addresses, selected_address_id: sel, updated_at: new Date().toISOString() })
+          .eq('id', row.id)
+          .select('*')
+          .single();
+        return formatAccount(data);
       }
     }
     for (const acc of memAccounts.values()) {
@@ -395,22 +426,27 @@ const AccountRepo = {
   },
 
   async updateAddress(accountId, addressId, updatedFields) {
-    if (mongoose.connection.readyState === 1) {
-      const acc = await MongooseAccountModel.findById(accountId);
-      if (acc) {
-        acc.addresses = acc.addresses.map((addr) =>
+    const sb = getClient();
+    if (sb) {
+      const row = await findSupabaseAccountById(sb, accountId);
+      if (row) {
+        const addresses = (Array.isArray(row.addresses) ? row.addresses : []).map((addr) =>
           String(addr.id || addr._id) === String(addressId) ? { ...addr, ...updatedFields } : addr
         );
-        acc.markModified('addresses');
-        await acc.save();
-        return acc;
+        const { data } = await sb
+          .from('accounts')
+          .update({ addresses, updated_at: new Date().toISOString() })
+          .eq('id', row.id)
+          .select('*')
+          .single();
+        return formatAccount(data);
       }
     }
     for (const acc of memAccounts.values()) {
       if (acc._id === accountId || acc.phone === accountId) {
         if (acc.addresses) {
           acc.addresses = acc.addresses.map((addr) =>
-            (addr.id || addr._id) === addressId ? { ...addr, ...updatedFields } : addr
+            String(addr.id || addr._id) === String(addressId) ? { ...addr, ...updatedFields } : addr
           );
         }
         return acc;
@@ -420,22 +456,31 @@ const AccountRepo = {
   },
 
   async deleteAddress(accountId, addressId) {
-    if (mongoose.connection.readyState === 1) {
-      const acc = await MongooseAccountModel.findById(accountId);
-      if (acc) {
-        acc.addresses = acc.addresses.filter((addr) => String(addr.id || addr._id) !== String(addressId));
-        if (String(acc.selectedAddressId) === String(addressId)) {
-          acc.selectedAddressId = acc.addresses[0]?.id || '';
-        }
-        await acc.save();
-        return acc;
+    const sb = getClient();
+    if (sb) {
+      const row = await findSupabaseAccountById(sb, accountId);
+      if (row) {
+        const addresses = (Array.isArray(row.addresses) ? row.addresses : []).filter(
+          (addr) => String(addr.id || addr._id) !== String(addressId)
+        );
+        const sel =
+          String(row.selected_address_id) === String(addressId)
+            ? addresses[0]?.id || ''
+            : row.selected_address_id || '';
+        const { data } = await sb
+          .from('accounts')
+          .update({ addresses, selected_address_id: sel, updated_at: new Date().toISOString() })
+          .eq('id', row.id)
+          .select('*')
+          .single();
+        return formatAccount(data);
       }
     }
     for (const acc of memAccounts.values()) {
       if (acc._id === accountId || acc.phone === accountId) {
         if (acc.addresses) {
-          acc.addresses = acc.addresses.filter((addr) => (addr.id || addr._id) !== addressId);
-          if (acc.selectedAddressId === addressId) {
+          acc.addresses = acc.addresses.filter((addr) => String(addr.id || addr._id) !== String(addressId));
+          if (String(acc.selectedAddressId) === String(addressId)) {
             acc.selectedAddressId = acc.addresses[0]?.id || '';
           }
         }
@@ -446,12 +491,17 @@ const AccountRepo = {
   },
 
   async setSelectedAddress(accountId, addressId) {
-    if (mongoose.connection.readyState === 1) {
-      const acc = await MongooseAccountModel.findById(accountId);
-      if (acc) {
-        acc.selectedAddressId = addressId;
-        await acc.save();
-        return acc;
+    const sb = getClient();
+    if (sb) {
+      const row = await findSupabaseAccountById(sb, accountId);
+      if (row) {
+        const { data } = await sb
+          .from('accounts')
+          .update({ selected_address_id: String(addressId || ''), updated_at: new Date().toISOString() })
+          .eq('id', row.id)
+          .select('*')
+          .single();
+        return formatAccount(data);
       }
     }
     for (const acc of memAccounts.values()) {
@@ -465,13 +515,17 @@ const AccountRepo = {
 
   async updateAddresses(accountId, addresses) {
     const list = Array.isArray(addresses) ? addresses : [];
-    if (mongoose.connection.readyState === 1) {
-      const acc = await MongooseAccountModel.findById(accountId);
-      if (acc) {
-        acc.addresses = list;
-        acc.markModified('addresses');
-        await acc.save();
-        return acc;
+    const sb = getClient();
+    if (sb) {
+      const row = await findSupabaseAccountById(sb, accountId);
+      if (row) {
+        const { data } = await sb
+          .from('accounts')
+          .update({ addresses: list, updated_at: new Date().toISOString() })
+          .eq('id', row.id)
+          .select('*')
+          .single();
+        return formatAccount(data);
       }
     }
     for (const acc of memAccounts.values()) {
@@ -485,12 +539,20 @@ const AccountRepo = {
 
   async getUserAddresses(tgUserId = 'default') {
     const uid = normTgId(tgUserId);
-    if (mongoose.connection.readyState === 1) {
-      const doc = await MongooseUserAddressModel.findOne({ telegramUserId: uid });
-      return {
-        addresses: Array.isArray(doc?.addresses) ? doc.addresses : [],
-        selectedAddressId: doc?.selectedAddressId || '',
-      };
+    const sb = getClient();
+    if (sb) {
+      const { data, error } = await sb
+        .from('user_addresses')
+        .select('*')
+        .eq('telegram_user_id', uid)
+        .maybeSingle();
+      if (!error) {
+        return {
+          addresses: Array.isArray(data?.addresses) ? data.addresses : [],
+          selectedAddressId: String(data?.selected_address_id || ''),
+        };
+      }
+      if (isTableMissingError(error)) warnMissingTableOnce(error);
     }
     const mem = memUserAddresses.get(uid);
     return {
@@ -503,13 +565,19 @@ const AccountRepo = {
     const uid = normTgId(tgUserId);
     const list = Array.isArray(addresses) ? addresses : [];
     const sel = selectedAddressId || list[0]?.id || '';
-    if (mongoose.connection.readyState === 1) {
-      await MongooseUserAddressModel.findOneAndUpdate(
-        { telegramUserId: uid },
-        { $set: { telegramUserId: uid, addresses: list, selectedAddressId: sel } },
-        { upsert: true, returnDocument: 'after' }
+    const sb = getClient();
+    if (sb) {
+      const { error } = await sb.from('user_addresses').upsert(
+        {
+          telegram_user_id: uid,
+          addresses: list,
+          selected_address_id: String(sel),
+          updated_at: new Date().toISOString(),
+        },
+        { onConflict: 'telegram_user_id' }
       );
-      return { addresses: list, selectedAddressId: sel };
+      if (!error) return { addresses: list, selectedAddressId: sel };
+      if (isTableMissingError(error)) warnMissingTableOnce(error);
     }
     memUserAddresses.set(uid, { addresses: list, selectedAddressId: sel });
     return { addresses: list, selectedAddressId: sel };
@@ -551,9 +619,10 @@ const AccountRepo = {
     if (!found) {
       next.unshift({ ...updatedFields, addedAt: updatedFields.addedAt || Date.now() });
     }
-    const nextSel = String(cur.selectedAddressId) === String(addressId) && updatedFields.id
-      ? updatedFields.id
-      : cur.selectedAddressId;
+    const nextSel =
+      String(cur.selectedAddressId) === String(addressId) && updatedFields.id
+        ? updatedFields.id
+        : cur.selectedAddressId;
     return await this._saveUserAddressState(uid, next, nextSel);
   },
 
@@ -561,7 +630,8 @@ const AccountRepo = {
     const uid = normTgId(tgUserId);
     const cur = await this.getUserAddresses(uid);
     const next = cur.addresses.filter((addr) => String(addr.id || addr._id) !== String(addressId));
-    const nextSel = String(cur.selectedAddressId) === String(addressId) ? (next[0]?.id || '') : cur.selectedAddressId;
+    const nextSel =
+      String(cur.selectedAddressId) === String(addressId) ? (next[0]?.id || '') : cur.selectedAddressId;
     return await this._saveUserAddressState(uid, next, nextSel);
   },
 
@@ -578,7 +648,14 @@ const AccountRepo = {
     let removedCount = 0;
     const processAcc = async (acc, saveFn) => {
       const list = Array.isArray(acc.addresses) ? acc.addresses : [];
-      const expired = list.filter((a) => a && a.addedAt && !a.isUserSaved && String(a.id || a._id) !== String(acc.selectedAddressId || '') && Number(a.addedAt) <= cutoff);
+      const expired = list.filter(
+        (a) =>
+          a &&
+          a.addedAt &&
+          !a.isUserSaved &&
+          String(a.id || a._id) !== String(acc.selectedAddressId || '') &&
+          Number(a.addedAt) <= cutoff
+      );
       if (expired.length === 0) return;
       const expiredIds = new Set(expired.map((a) => String(a.id || a._id)));
       acc.addresses = list.filter((a) => !expiredIds.has(String(a.id || a._id)));
@@ -593,34 +670,35 @@ const AccountRepo = {
         }
       }
     };
-    const processUserDoc = async () => {
-      // Keep the Telegram user's saved/default address permanently (never auto-remove)
-    };
-    if (mongoose.connection.readyState === 1) {
-      const accs = await MongooseAccountModel.find({ 'addresses.0': { $exists: true } });
-      for (const acc of accs) {
-        await processAcc(acc, async () => {
-          acc.markModified('addresses');
-          await acc.save();
-        });
+
+    const sb = getClient();
+    if (sb) {
+      const { data: rows, error } = await sb.from('accounts').select('*');
+      if (!error) {
+        for (const row of rows || []) {
+          const acc = formatAccount(row);
+          if (!acc.addresses.length) continue;
+          await processAcc(acc, async () => {
+            await sb
+              .from('accounts')
+              .update({
+                addresses: acc.addresses,
+                selected_address_id: acc.selectedAddressId,
+                updated_at: new Date().toISOString(),
+              })
+              .eq('id', row.id);
+          });
+        }
+        return removedCount;
       }
-      const userDocs = await MongooseUserAddressModel.find({ 'addresses.0': { $exists: true } });
-      for (const doc of userDocs) {
-        await processUserDoc(doc, async () => {
-          doc.markModified('addresses');
-          await doc.save();
-        });
-      }
-      return removedCount;
+      if (isTableMissingError(error)) warnMissingTableOnce(error);
     }
+
     for (const acc of memAccounts.values()) {
       await processAcc(acc, async () => {});
-    }
-    for (const doc of memUserAddresses.values()) {
-      await processUserDoc(doc, async () => {});
     }
     return removedCount;
   },
 };
 
-module.exports = { Account: MongooseAccountModel, AccountRepo };
+module.exports = { AccountRepo };

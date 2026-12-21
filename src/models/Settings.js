@@ -1,179 +1,121 @@
-const mongoose = require('mongoose');
-
-const settingsSchema = new mongoose.Schema(
-  {
-    key: {
-      type: String,
-      required: true,
-      unique: true,
-      default: 'app_config',
-    },
-    orderFee: {
-      type: Number,
-      default: 0,
-      min: 0,
-    },
-    minDeposit: {
-      type: Number,
-      default: 15,
-      min: 1,
-    },
-    forceJoinEnabled: {
-      type: Boolean,
-      default: false,
-    },
-    forceJoinChannel: {
-      type: String,
-      default: '',
-      trim: true,
-    },
-    forceJoinUrl: {
-      type: String,
-      default: '',
-      trim: true,
-    },
-    defaultBulkLimit: {
-      type: Number,
-      default: 20,
-      min: 1,
-    },
-  },
-  { timestamps: true }
-);
-
-const bulkAccessSchema = new mongoose.Schema(
-  {
-    telegramUserId: {
-      type: String,
-      required: true,
-      unique: true,
-      index: true,
-      trim: true,
-    },
-    maxJson: {
-      type: Number,
-      required: true,
-      min: 1,
-    },
-    usedCount: {
-      type: Number,
-      default: 0,
-      min: 0,
-    },
-    expiresAt: {
-      type: Date,
-      default: null,
-    },
-    referredBy: {
-      type: String,
-      default: '',
-      trim: true,
-    },
-    pendingReferredBy: {
-      type: String,
-      default: '',
-      trim: true,
-    },
-    referStatus: {
-      type: String,
-      enum: ['', 'pending', 'verified', 'failed'],
-      default: '',
-    },
-    referCount: {
-      type: Number,
-      default: 0,
-      min: 0,
-    },
-    spentReferPoints: {
-      type: Number,
-      default: 0,
-      min: 0,
-    },
-    bonusJson: {
-      type: Number,
-      default: 0,
-      min: 0,
-    },
-  },
-  { timestamps: true }
-);
-
-let SettingsModel;
-let BulkAccessModel;
-try {
-  SettingsModel = mongoose.model('Settings', settingsSchema);
-} catch (e) {
-  SettingsModel = mongoose.models.Settings;
-}
-try {
-  BulkAccessModel = mongoose.model('BulkAccess', bulkAccessSchema);
-} catch (e) {
-  BulkAccessModel = mongoose.models.BulkAccess;
-}
+const {
+  getSupabase,
+  isSupabaseConfigured,
+  isTableMissingError,
+  warnMissingTableOnce,
+} = require('../config/supabase');
 
 const memBulkAccess = new Map();
 
 let memSettings = {
   key: 'app_config',
   orderFee: 0,
-  minDeposit: 15,
+  minDeposit: 0,
   forceJoinEnabled: false,
   forceJoinChannel: '',
   forceJoinUrl: '',
   defaultBulkLimit: 20,
 };
 
+function getClient() {
+  if (!isSupabaseConfigured()) return null;
+  return getSupabase();
+}
+
 const formatSettings = (doc) => ({
   orderFee: 0,
-  minDeposit: Number(doc?.minDeposit ?? 15),
-  forceJoinEnabled: Boolean(doc?.forceJoinEnabled),
-  forceJoinChannel: String(doc?.forceJoinChannel || ''),
-  forceJoinUrl: String(doc?.forceJoinUrl || ''),
-  defaultBulkLimit: Math.max(1, Math.round(Number(doc?.defaultBulkLimit ?? 20))),
+  minDeposit: Number(doc?.min_deposit ?? doc?.minDeposit ?? 0),
+  forceJoinEnabled: Boolean(doc?.force_join_enabled ?? doc?.forceJoinEnabled),
+  forceJoinChannel: String(doc?.force_join_channel ?? doc?.forceJoinChannel ?? ''),
+  forceJoinUrl: String(doc?.force_join_url ?? doc?.forceJoinUrl ?? ''),
+  defaultBulkLimit: Math.max(1, Math.round(Number(doc?.default_bulk_limit ?? doc?.defaultBulkLimit ?? 20))),
 });
+
+const formatBulkDoc = (row) => {
+  if (!row) return null;
+  return {
+    telegramUserId: String(row.telegram_user_id ?? row.telegramUserId ?? ''),
+    maxJson: Number(row.max_json ?? row.maxJson ?? 0),
+    usedCount: Number(row.used_count ?? row.usedCount ?? 0),
+    expiresAt: row.expires_at || row.expiresAt || null,
+    referredBy: String(row.referred_by ?? row.referredBy ?? ''),
+    pendingReferredBy: String(row.pending_referred_by ?? row.pendingReferredBy ?? ''),
+    referStatus: String(row.refer_status ?? row.referStatus ?? ''),
+    referCount: Number(row.refer_count ?? row.referCount ?? 0),
+    spentReferPoints: Number(row.spent_refer_points ?? row.spentReferPoints ?? 0),
+    bonusJson: Number(row.bonus_json ?? row.bonusJson ?? 0),
+  };
+};
 
 const SettingsRepo = {
   async get() {
-    if (mongoose.connection.readyState === 1) {
-      let doc = await SettingsModel.findOne({ key: 'app_config' });
-      if (!doc) {
-        doc = await SettingsModel.create({ key: 'app_config', orderFee: 0, minDeposit: 0 });
+    const sb = getClient();
+    if (sb) {
+      const { data, error } = await sb
+        .from('settings')
+        .select('*')
+        .eq('key', 'app_config')
+        .maybeSingle();
+      if (!error) {
+        if (!data) {
+          const { data: created } = await sb
+            .from('settings')
+            .upsert({ key: 'app_config', order_fee: 0, min_deposit: 0 }, { onConflict: 'key' })
+            .select('*')
+            .maybeSingle();
+          return formatSettings(created || memSettings);
+        }
+        return formatSettings(data);
       }
-      return formatSettings(doc);
+      if (isTableMissingError(error)) warnMissingTableOnce(error);
     }
     return formatSettings(memSettings);
   },
 
   async update({ orderFee, minDeposit, forceJoinEnabled, forceJoinChannel, forceJoinUrl, defaultBulkLimit }) {
-    const patch = {};
+    const dbPatch = { updated_at: new Date().toISOString() };
+    const memPatch = {};
     if (orderFee !== undefined && !isNaN(Number(orderFee)) && Number(orderFee) >= 0) {
-      patch.orderFee = Math.round(Number(orderFee) * 100) / 100;
+      const val = Math.round(Number(orderFee) * 100) / 100;
+      dbPatch.order_fee = val;
+      memPatch.orderFee = val;
     }
-    if (minDeposit !== undefined && !isNaN(Number(minDeposit)) && Number(minDeposit) >= 1) {
-      patch.minDeposit = Math.round(Number(minDeposit));
+    if (minDeposit !== undefined && !isNaN(Number(minDeposit)) && Number(minDeposit) >= 0) {
+      const val = Math.round(Number(minDeposit));
+      dbPatch.min_deposit = val;
+      memPatch.minDeposit = val;
     }
     if (forceJoinEnabled !== undefined) {
-      patch.forceJoinEnabled = Boolean(forceJoinEnabled);
+      dbPatch.force_join_enabled = Boolean(forceJoinEnabled);
+      memPatch.forceJoinEnabled = Boolean(forceJoinEnabled);
     }
     if (forceJoinChannel !== undefined) {
-      patch.forceJoinChannel = String(forceJoinChannel).trim();
+      const val = String(forceJoinChannel).trim();
+      dbPatch.force_join_channel = val;
+      memPatch.forceJoinChannel = val;
     }
     if (forceJoinUrl !== undefined) {
-      patch.forceJoinUrl = String(forceJoinUrl).trim();
+      const val = String(forceJoinUrl).trim();
+      dbPatch.force_join_url = val;
+      memPatch.forceJoinUrl = val;
     }
     if (defaultBulkLimit !== undefined && !isNaN(Number(defaultBulkLimit)) && Number(defaultBulkLimit) >= 1) {
-      patch.defaultBulkLimit = Math.round(Number(defaultBulkLimit));
+      const val = Math.round(Number(defaultBulkLimit));
+      dbPatch.default_bulk_limit = val;
+      memPatch.defaultBulkLimit = val;
     }
 
-    if (mongoose.connection.readyState === 1) {
-      const updated = await SettingsModel.findOneAndUpdate(
-        { key: 'app_config' },
-        { $set: patch },
-        { returnDocument: 'after', upsert: true }
-      );
-      return formatSettings(updated);
+    const sb = getClient();
+    if (sb) {
+      const { data, error } = await sb
+        .from('settings')
+        .upsert({ key: 'app_config', ...dbPatch }, { onConflict: 'key' })
+        .select('*')
+        .single();
+      if (!error) return formatSettings(data);
+      if (isTableMissingError(error)) warnMissingTableOnce(error);
     }
-    memSettings = { ...memSettings, ...patch };
+    memSettings = { ...memSettings, ...memPatch };
     return formatSettings(memSettings);
   },
 };
@@ -193,15 +135,31 @@ const BulkAccessRepo = {
   async getCustom(tgUserId) {
     const uid = String(tgUserId || '').trim();
     if (!uid) return null;
-    if (mongoose.connection.readyState === 1) {
-      return await BulkAccessModel.findOne({ telegramUserId: uid }).lean();
+    const sb = getClient();
+    if (sb) {
+      const { data, error } = await sb
+        .from('bulk_access')
+        .select('*')
+        .eq('telegram_user_id', uid)
+        .maybeSingle();
+      if (!error) return formatBulkDoc(data);
+      if (isTableMissingError(error)) warnMissingTableOnce(error);
     }
-    return memBulkAccess.get(uid) || null;
+    return formatBulkDoc(memBulkAccess.get(uid) || null);
   },
 
   async getEffectiveLimit(tgUserId, isAdmin = false) {
     if (isAdmin) {
-      return { isUnlimited: true, isCustom: false, maxJson: Infinity, usedCount: 0, remaining: Infinity, bonusJson: 0, referCount: 0, expiresAt: null };
+      return {
+        isUnlimited: true,
+        isCustom: false,
+        maxJson: Infinity,
+        usedCount: 0,
+        remaining: Infinity,
+        bonusJson: 0,
+        referCount: 0,
+        expiresAt: null,
+      };
     }
     const cfg = await SettingsRepo.get();
     const defLimit = Math.max(1, Number(cfg.defaultBulkLimit || 20));
@@ -245,27 +203,38 @@ const BulkAccessRepo = {
     if (!/^\d+$/.test(refId)) return { recorded: false, reason: 'invalid_ref' };
 
     const doc = await this.getCustom(uid);
-    if (doc && (doc.referredBy || doc.pendingReferredBy)) {
+    if (doc && (doc.referredBy || doc.pendingReferredBy || doc.referStatus === 'failed')) {
       return { recorded: false, reason: 'already_tracked' };
     }
 
-    if (mongoose.connection.readyState === 1) {
-      const updated = await BulkAccessModel.findOneAndUpdate(
-        {
-          telegramUserId: uid,
-          referredBy: { $in: ['', null] },
-          pendingReferredBy: { $in: ['', null] },
-        },
-        {
-          $set: { pendingReferredBy: refId, referStatus: 'pending' },
-          $setOnInsert: { maxJson: 0, usedCount: 0, referCount: 0, spentReferPoints: 0, bonusJson: 0 },
-        },
-        { upsert: true, returnDocument: 'after' }
-      ).lean().catch(() => null);
-      if (!updated || String(updated.pendingReferredBy || '') !== refId) {
-        return { recorded: false, reason: 'already_tracked' };
+    const sb = getClient();
+    if (sb) {
+      if (!doc) {
+        const { error } = await sb.from('bulk_access').insert({
+          telegram_user_id: uid,
+          pending_referred_by: refId,
+          refer_status: 'pending',
+        });
+        if (!error) return { recorded: true, referrerId: refId };
+        if (String(error.code) === '23505') return { recorded: false, reason: 'already_tracked' };
+        if (isTableMissingError(error)) warnMissingTableOnce(error);
+      } else {
+        const { data, error } = await sb
+          .from('bulk_access')
+          .update({
+            pending_referred_by: refId,
+            refer_status: 'pending',
+            updated_at: new Date().toISOString(),
+          })
+          .eq('telegram_user_id', uid)
+          .eq('referred_by', '')
+          .eq('pending_referred_by', '')
+          .neq('refer_status', 'failed')
+          .select('telegram_user_id')
+          .maybeSingle();
+        if (!error) return data ? { recorded: true, referrerId: refId } : { recorded: false, reason: 'already_tracked' };
+        if (isTableMissingError(error)) warnMissingTableOnce(error);
       }
-      return { recorded: true, referrerId: refId };
     }
 
     const existing = memBulkAccess.get(uid) || {
@@ -280,7 +249,7 @@ const BulkAccessRepo = {
       referStatus: '',
       expiresAt: null,
     };
-    if (existing.referredBy || existing.pendingReferredBy) {
+    if (existing.referredBy || existing.pendingReferredBy || existing.referStatus === 'failed') {
       return { recorded: false, reason: 'already_tracked' };
     }
     existing.pendingReferredBy = refId;
@@ -294,55 +263,81 @@ const BulkAccessRepo = {
     const bonus = Math.max(0, Math.round(Number(bonusPerRefer) || 0));
     if (!uid) return { credited: false };
 
-    if (mongoose.connection.readyState === 1) {
-      const pendingDoc = await BulkAccessModel.findOne({
-        telegramUserId: uid,
-        referredBy: { $in: ['', null] },
-        pendingReferredBy: { $ne: '' },
-      }).lean();
-      if (!pendingDoc || !pendingDoc.pendingReferredBy) {
-        return { credited: false };
+    const sb = getClient();
+    if (sb) {
+      // STRICT: only credit if refer_status is 'pending' (never if already failed or verified!)
+      const { data: pendingDoc, error } = await sb
+        .from('bulk_access')
+        .select('*')
+        .eq('telegram_user_id', uid)
+        .eq('referred_by', '')
+        .eq('refer_status', 'pending')
+        .neq('pending_referred_by', '')
+        .maybeSingle();
+
+      if (!error) {
+        if (!pendingDoc || !pendingDoc.pending_referred_by) return { credited: false };
+        const refId = String(pendingDoc.pending_referred_by).trim();
+        if (!refId || refId === uid) return { credited: false };
+
+        const { data: claimed } = await sb
+          .from('bulk_access')
+          .update({
+            referred_by: refId,
+            pending_referred_by: '',
+            refer_status: 'verified',
+            updated_at: new Date().toISOString(),
+          })
+          .eq('telegram_user_id', uid)
+          .eq('referred_by', '')
+          .eq('pending_referred_by', refId)
+          .eq('refer_status', 'pending')
+          .select('telegram_user_id')
+          .maybeSingle();
+
+        if (!claimed) return { credited: false };
+
+        // Read/upsert referrer counts
+        const { data: refRow } = await sb
+          .from('bulk_access')
+          .select('*')
+          .eq('telegram_user_id', refId)
+          .maybeSingle();
+
+        const nextReferCount = Number(refRow?.refer_count || 0) + 1;
+        const nextBonusJson = Number(refRow?.bonus_json || 0) + bonus;
+        const curSpent = Number(refRow?.spent_refer_points || 0);
+
+        await sb.from('bulk_access').upsert(
+          {
+            telegram_user_id: refId,
+            refer_count: nextReferCount,
+            bonus_json: nextBonusJson,
+            spent_refer_points: curSpent,
+            updated_at: new Date().toISOString(),
+          },
+          { onConflict: 'telegram_user_id' }
+        );
+
+        return {
+          credited: true,
+          referrerId: refId,
+          bonusAdded: bonus,
+          referCount: nextReferCount,
+          totalBonus: nextBonusJson,
+          availablePoints: Math.max(0, nextReferCount - curSpent),
+        };
       }
-      const refId = String(pendingDoc.pendingReferredBy).trim();
-      if (!refId || refId === uid) return { credited: false };
-
-      const claimed = await BulkAccessModel.findOneAndUpdate(
-        {
-          telegramUserId: uid,
-          referredBy: { $in: ['', null] },
-          pendingReferredBy: refId,
-        },
-        {
-          $set: { referredBy: refId, pendingReferredBy: '', referStatus: 'verified' },
-        },
-        { returnDocument: 'after' }
-      ).lean();
-
-      if (!claimed) return { credited: false };
-
-      const updatedRef = await BulkAccessModel.findOneAndUpdate(
-        { telegramUserId: refId },
-        {
-          $inc: { referCount: 1, bonusJson: bonus },
-          $setOnInsert: { maxJson: 0, usedCount: 0, spentReferPoints: 0 },
-        },
-        { returnDocument: 'after', upsert: true }
-      ).lean();
-
-      const referCount = Number(updatedRef?.referCount || 1);
-      const spent = Number(updatedRef?.spentReferPoints || 0);
-      return {
-        credited: true,
-        referrerId: refId,
-        bonusAdded: bonus,
-        referCount,
-        totalBonus: Number(updatedRef?.bonusJson || bonus),
-        availablePoints: Math.max(0, referCount - spent),
-      };
+      if (isTableMissingError(error)) warnMissingTableOnce(error);
     }
 
     const existingNew = memBulkAccess.get(uid);
-    if (!existingNew || existingNew.referredBy || !existingNew.pendingReferredBy) {
+    if (
+      !existingNew ||
+      existingNew.referredBy ||
+      !existingNew.pendingReferredBy ||
+      existingNew.referStatus !== 'pending'
+    ) {
       return { credited: false };
     }
     const refId = String(existingNew.pendingReferredBy).trim();
@@ -384,19 +379,28 @@ const BulkAccessRepo = {
     const uid = String(newUserId || '').trim();
     if (!uid) return { failed: false };
 
-    if (mongoose.connection.readyState === 1) {
-      const updated = await BulkAccessModel.findOneAndUpdate(
-        {
-          telegramUserId: uid,
-          referredBy: { $in: ['', null] },
-          pendingReferredBy: { $ne: '' },
-          referStatus: { $ne: 'failed' },
-        },
-        { $set: { referStatus: 'failed' } },
-        { returnDocument: 'before' }
-      ).lean();
-      if (!updated || !updated.pendingReferredBy) return { failed: false };
-      return { failed: true, referrerId: String(updated.pendingReferredBy) };
+    const sb = getClient();
+    if (sb) {
+      const { data: pendingDoc, error } = await sb
+        .from('bulk_access')
+        .select('pending_referred_by, refer_status')
+        .eq('telegram_user_id', uid)
+        .eq('referred_by', '')
+        .neq('pending_referred_by', '')
+        .maybeSingle();
+
+      if (!error) {
+        if (!pendingDoc || !pendingDoc.pending_referred_by) return { failed: false };
+        const alreadyFailed = pendingDoc.refer_status === 'failed';
+        await sb
+          .from('bulk_access')
+          .update({ refer_status: 'failed', updated_at: new Date().toISOString() })
+          .eq('telegram_user_id', uid)
+          .eq('referred_by', '');
+        if (alreadyFailed) return { failed: false };
+        return { failed: true, referrerId: String(pendingDoc.pending_referred_by) };
+      }
+      if (isTableMissingError(error)) warnMissingTableOnce(error);
     }
 
     const existing = memBulkAccess.get(uid);
@@ -431,32 +435,53 @@ const BulkAccessRepo = {
     const n = Math.max(1, Math.round(Number(cost) || 0));
     if (!uid) return { ok: false, reason: 'invalid_user' };
 
-    if (mongoose.connection.readyState === 1) {
-      const updated = await BulkAccessModel.findOneAndUpdate(
-        {
-          telegramUserId: uid,
-          $expr: {
-            $gte: [
-              { $subtract: [{ $ifNull: ['$referCount', 0] }, { $ifNull: ['$spentReferPoints', 0] }] },
-              n,
-            ],
-          },
-        },
-        { $inc: { spentReferPoints: n } },
-        { returnDocument: 'after' }
-      ).lean();
-      if (!updated) {
-        const stats = await this.getReferStats(uid);
-        return { ok: false, reason: 'insufficient_points', ...stats };
+    const sb = getClient();
+    if (sb) {
+      const { data: rpcRows, error: rpcErr } = await sb.rpc('spend_refer_points', {
+        p_user_id: uid,
+        p_cost: n,
+      });
+
+      if (!rpcErr) {
+        const row = Array.isArray(rpcRows) ? rpcRows[0] : rpcRows;
+        if (!row) return { ok: false, reason: 'insufficient_points', referCount: 0, spentReferPoints: 0, availablePoints: 0 };
+        return {
+          ok: Boolean(row.ok),
+          reason: row.ok ? undefined : 'insufficient_points',
+          referCount: Number(row.refer_count || 0),
+          spentReferPoints: Number(row.spent_refer_points || 0),
+          availablePoints: Number(row.available_points || 0),
+        };
       }
-      const referCount = Math.max(0, Math.round(Number(updated.referCount || 0)));
-      const spentReferPoints = Math.max(0, Math.round(Number(updated.spentReferPoints || 0)));
-      return {
-        ok: true,
-        referCount,
-        spentReferPoints,
-        availablePoints: Math.max(0, referCount - spentReferPoints),
-      };
+
+      if (isTableMissingError(rpcErr)) {
+        warnMissingTableOnce(rpcErr);
+      } else {
+        // Fallback optimistic check
+        const stats = await this.getReferStats(uid);
+        if (stats.availablePoints < n) {
+          return { ok: false, reason: 'insufficient_points', ...stats };
+        }
+        const { data: updated } = await sb
+          .from('bulk_access')
+          .update({ spent_refer_points: stats.spentReferPoints + n, updated_at: new Date().toISOString() })
+          .eq('telegram_user_id', uid)
+          .eq('spent_refer_points', stats.spentReferPoints)
+          .select('*')
+          .maybeSingle();
+        if (!updated) {
+          const cur = await this.getReferStats(uid);
+          return { ok: false, reason: 'insufficient_points', ...cur };
+        }
+        const referCount = Number(updated.refer_count || 0);
+        const spentReferPoints = Number(updated.spent_refer_points || 0);
+        return {
+          ok: true,
+          referCount,
+          spentReferPoints,
+          availablePoints: Math.max(0, referCount - spentReferPoints),
+        };
+      }
     }
 
     const doc = memBulkAccess.get(uid);
@@ -486,15 +511,22 @@ const BulkAccessRepo = {
     const n = Math.max(1, Math.round(Number(cost) || 0));
     if (!uid) return;
 
-    if (mongoose.connection.readyState === 1) {
-      const doc = await BulkAccessModel.findOne({ telegramUserId: uid }).lean();
-      if (!doc) return;
-      const nextSpent = Math.max(0, Number(doc.spentReferPoints || 0) - n);
-      await BulkAccessModel.updateOne(
-        { telegramUserId: uid },
-        { $set: { spentReferPoints: nextSpent } }
-      );
-      return;
+    const sb = getClient();
+    if (sb) {
+      const { data: doc, error } = await sb
+        .from('bulk_access')
+        .select('spent_refer_points')
+        .eq('telegram_user_id', uid)
+        .maybeSingle();
+      if (!error && doc) {
+        const nextSpent = Math.max(0, Number(doc.spent_refer_points || 0) - n);
+        await sb
+          .from('bulk_access')
+          .update({ spent_refer_points: nextSpent, updated_at: new Date().toISOString() })
+          .eq('telegram_user_id', uid);
+        return;
+      }
+      if (isTableMissingError(error)) warnMissingTableOnce(error);
     }
 
     const doc = memBulkAccess.get(uid);
@@ -504,7 +536,6 @@ const BulkAccessRepo = {
   },
 
   async recordReferral(newUserId, referrerId, bonusPerRefer = 10) {
-    // Keep legacy callers safe: only finalize if called explicitly on verified flow
     const pending = await this.recordPendingReferral(newUserId, referrerId);
     if (!pending.recorded) return { credited: false, reason: pending.reason };
     return this.finalizeReferralOnVerify(newUserId, bonusPerRefer);
@@ -514,28 +545,44 @@ const BulkAccessRepo = {
     const uid = String(tgUserId || '').trim();
     const d = Math.max(1, Number(days || 1));
     const m = Math.max(1, Math.round(Number(maxJson || 5)));
-    const expiresAt = new Date(Date.now() + d * 86400000);
-    const data = { telegramUserId: uid, maxJson: m, usedCount: 0, expiresAt };
-    if (mongoose.connection.readyState === 1) {
-      return await BulkAccessModel.findOneAndUpdate(
-        { telegramUserId: uid },
-        { $set: data },
-        { returnDocument: 'after', upsert: true }
-      ).lean();
+    const expiresAt = new Date(Date.now() + d * 86400000).toISOString();
+
+    const sb = getClient();
+    if (sb) {
+      const { data, error } = await sb
+        .from('bulk_access')
+        .upsert(
+          {
+            telegram_user_id: uid,
+            max_json: m,
+            used_count: 0,
+            expires_at: expiresAt,
+            updated_at: new Date().toISOString(),
+          },
+          { onConflict: 'telegram_user_id' }
+        )
+        .select('*')
+        .single();
+      if (!error) return formatBulkDoc(data);
+      if (isTableMissingError(error)) warnMissingTableOnce(error);
     }
+
     const prev = memBulkAccess.get(uid) || {};
-    const merged = { ...prev, ...data };
+    const merged = { ...prev, telegramUserId: uid, maxJson: m, usedCount: 0, expiresAt };
     memBulkAccess.set(uid, merged);
     return merged;
   },
 
   async revoke(tgUserId) {
     const uid = String(tgUserId || '').trim();
-    if (mongoose.connection.readyState === 1) {
-      return await BulkAccessModel.updateOne(
-        { telegramUserId: uid },
-        { $set: { maxJson: 0, usedCount: 0, expiresAt: null } }
-      );
+    const sb = getClient();
+    if (sb) {
+      const { error } = await sb
+        .from('bulk_access')
+        .update({ max_json: 0, used_count: 0, expires_at: null, updated_at: new Date().toISOString() })
+        .eq('telegram_user_id', uid);
+      if (!error) return true;
+      if (isTableMissingError(error)) warnMissingTableOnce(error);
     }
     const prev = memBulkAccess.get(uid);
     if (prev) {
@@ -568,28 +615,45 @@ const BulkAccessRepo = {
       decBonus = Math.min(Math.max(0, Number(doc.bonusJson || 0)), n - defLimit);
     }
     if (incUsed === 0 && decBonus === 0) return;
-    if (mongoose.connection.readyState === 1) {
-      await BulkAccessModel.updateOne(
-        { telegramUserId: uid },
-        { $inc: { usedCount: incUsed, bonusJson: -decBonus } }
-      );
-      return;
+
+    const sb = getClient();
+    if (sb) {
+      const { error } = await sb
+        .from('bulk_access')
+        .update({
+          used_count: Number(doc.usedCount || 0) + incUsed,
+          bonus_json: Math.max(0, Number(doc.bonusJson || 0) - decBonus),
+          updated_at: new Date().toISOString(),
+        })
+        .eq('telegram_user_id', uid);
+      if (!error) return;
+      if (isTableMissingError(error)) warnMissingTableOnce(error);
     }
-    doc.usedCount = Number(doc.usedCount || 0) + incUsed;
-    doc.bonusJson = Math.max(0, Number(doc.bonusJson || 0) - decBonus);
-    memBulkAccess.set(uid, doc);
+
+    const mem = memBulkAccess.get(uid) || doc;
+    mem.usedCount = Number(mem.usedCount || 0) + incUsed;
+    mem.bonusJson = Math.max(0, Number(mem.bonusJson || 0) - decBonus);
+    memBulkAccess.set(uid, mem);
   },
 
   async listActive() {
-    const now = new Date();
-    if (mongoose.connection.readyState === 1) {
-      return await BulkAccessModel.find({
-        maxJson: { $gt: 0 },
-        $or: [{ expiresAt: null }, { expiresAt: { $gt: now } }],
-      }).sort({ expiresAt: 1 }).lean();
+    const nowIso = new Date().toISOString();
+    const sb = getClient();
+    if (sb) {
+      const { data, error } = await sb
+        .from('bulk_access')
+        .select('*')
+        .gt('max_json', 0)
+        .or(`expires_at.is.null,expires_at.gt.${nowIso}`)
+        .order('expires_at', { ascending: true });
+      if (!error) return (data || []).map(formatBulkDoc);
+      if (isTableMissingError(error)) warnMissingTableOnce(error);
     }
-    return Array.from(memBulkAccess.values()).filter((d) => Number(d.maxJson) > 0 && (!d.expiresAt || new Date(d.expiresAt) > now));
+    const now = new Date();
+    return Array.from(memBulkAccess.values()).filter(
+      (d) => Number(d.maxJson) > 0 && (!d.expiresAt || new Date(d.expiresAt) > now)
+    );
   },
 };
 
-module.exports = { Settings: SettingsModel, SettingsRepo, BulkAccess: BulkAccessModel, BulkAccessRepo, isAdminUser, getAdminIds };
+module.exports = { SettingsRepo, BulkAccessRepo, isAdminUser, getAdminIds };

@@ -1,54 +1,36 @@
-const mongoose = require('mongoose');
 const crypto = require('crypto');
-
-const stockCategorySchema = new mongoose.Schema(
-  {
-    name: { type: String, required: true, trim: true, maxlength: 80 },
-    referCost: { type: Number, default: 1, min: 1, max: 1000 },
-    description: { type: String, default: '', trim: true, maxlength: 300 },
-    active: { type: Boolean, default: true },
-  },
-  { timestamps: true }
-);
-
-const stockItemSchema = new mongoose.Schema(
-  {
-    categoryId: { type: String, required: true, index: true, trim: true },
-    payload: { type: String, required: true },
-    claimedBy: { type: String, default: '', index: true, trim: true },
-    claimedAt: { type: Date, default: null },
-  },
-  { timestamps: true }
-);
-
-const StockCategoryModel =
-  mongoose.models.StockCategory || mongoose.model('StockCategory', stockCategorySchema);
-const StockItemModel =
-  mongoose.models.StockItem || mongoose.model('StockItem', stockItemSchema);
+const {
+  getSupabase,
+  isSupabaseConfigured,
+  isTableMissingError,
+  warnMissingTableOnce,
+} = require('../config/supabase');
 
 const memCategories = new Map();
 const memItems = [];
 
-function isDbConnected() {
-  return mongoose.connection && mongoose.connection.readyState === 1;
+const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+function getClient() {
+  if (!isSupabaseConfigured()) return null;
+  return getSupabase();
 }
 
 function makeMemId() {
   return crypto.randomBytes(8).toString('hex');
 }
 
-function formatCategory(doc, availableCount = 0, claimedCount = 0) {
-  if (!doc) return null;
-  const raw = typeof doc.toObject === 'function' ? doc.toObject() : doc;
+function formatCategory(row, availableCount = 0, claimedCount = 0) {
+  if (!row) return null;
   return {
-    id: String(raw._id || raw.id || ''),
-    name: String(raw.name || ''),
-    referCost: Math.max(1, Math.floor(Number(raw.referCost) || 1)),
-    description: String(raw.description || ''),
-    active: raw.active !== false,
+    id: String(row.id || ''),
+    name: String(row.name || ''),
+    referCost: Math.max(1, Math.floor(Number(row.refer_cost ?? row.referCost) || 1)),
+    description: String(row.description || 'Instant use only'),
+    active: row.active !== false,
     availableCount: Number(availableCount) || 0,
     claimedCount: Number(claimedCount) || 0,
-    createdAt: raw.createdAt ? new Date(raw.createdAt) : new Date(),
+    createdAt: row.created_at || row.createdAt ? new Date(row.created_at || row.createdAt) : new Date(),
   };
 }
 
@@ -56,7 +38,7 @@ function parseStockJsonItems(rawText) {
   const text = String(rawText || '').trim();
   if (!text) return [];
 
-  // 1) Try full JSON parse (array of objects/strings or single object)
+  // 1) Standard JSON (array or single object)
   try {
     const parsed = JSON.parse(text);
     if (Array.isArray(parsed)) {
@@ -69,13 +51,12 @@ function parseStockJsonItems(rawText) {
       return [JSON.stringify(parsed, null, 2)];
     }
   } catch {
-    // Fallback to line-by-line or brace-balanced extraction
+    // Fallback below
   }
 
-  // 2) Try newline-delimited JSON objects
+  // 2) Newline-delimited JSON objects
   const lineItems = [];
-  const lines = text.split(/\r?\n/);
-  for (const line of lines) {
+  for (const line of text.split(/\r?\n/)) {
     const trimmed = line.trim();
     if (!trimmed) continue;
     try {
@@ -84,12 +65,12 @@ function parseStockJsonItems(rawText) {
         lineItems.push(JSON.stringify(parsed, null, 2));
       }
     } catch {
-      // Ignore invalid lines below
+      // Ignore invalid lines
     }
   }
   if (lineItems.length > 0) return lineItems;
 
-  // 3) Brace-balanced JSON object extraction (handles concatenated pretty/minified JSONs)
+  // 3) Brace-balanced JSON object extraction (handles concatenated JSON objects)
   const extracted = [];
   let depth = 0;
   let start = -1;
@@ -137,37 +118,34 @@ function parseStockJsonItems(rawText) {
 
 const StockRepo = {
   async listCategories({ activeOnly = false } = {}) {
-    if (isDbConnected()) {
-      const query = activeOnly ? { active: true } : {};
-      const cats = await StockCategoryModel.find(query).sort({ createdAt: 1 }).lean();
-      if (cats.length === 0) return [];
+    const sb = getClient();
+    if (sb) {
+      let query = sb.from('stock_categories').select('*').order('created_at', { ascending: true });
+      if (activeOnly) query = query.eq('active', true);
+      const { data: cats, error } = await query;
+      if (!error) {
+        if (!cats || cats.length === 0) return [];
+        const ids = cats.map((c) => c.id);
+        const { data: items } = await sb
+          .from('stock_items')
+          .select('category_id, claimed_by')
+          .in('category_id', ids);
 
-      const ids = cats.map((c) => String(c._id));
-      const agg = await StockItemModel.aggregate([
-        { $match: { categoryId: { $in: ids } } },
-        {
-          $group: {
-            _id: '$categoryId',
-            available: {
-              $sum: { $cond: [{ $eq: ['$claimedBy', ''] }, 1, 0] },
-            },
-            claimed: {
-              $sum: { $cond: [{ $ne: ['$claimedBy', ''] }, 1, 0] },
-            },
-          },
-        },
-      ]);
-      const countMap = new Map();
-      for (const row of agg) {
-        countMap.set(String(row._id), {
-          available: row.available || 0,
-          claimed: row.claimed || 0,
+        const countMap = new Map();
+        for (const it of items || []) {
+          const cid = String(it.category_id);
+          const cur = countMap.get(cid) || { available: 0, claimed: 0 };
+          if (it.claimed_by) cur.claimed += 1;
+          else cur.available += 1;
+          countMap.set(cid, cur);
+        }
+        return cats.map((c) => {
+          const counts = countMap.get(String(c.id)) || { available: 0, claimed: 0 };
+          return formatCategory(c, counts.available, counts.claimed);
         });
       }
-      return cats.map((c) => {
-        const counts = countMap.get(String(c._id)) || { available: 0, claimed: 0 };
-        return formatCategory(c, counts.available, counts.claimed);
-      });
+      if (isTableMissingError(error)) warnMissingTableOnce(error);
+      else console.warn('[Supabase Stock.listCategories]:', error.message);
     }
 
     const result = [];
@@ -189,15 +167,22 @@ const StockRepo = {
     const cid = String(id || '').trim();
     if (!cid) return null;
 
-    if (isDbConnected()) {
-      if (!mongoose.Types.ObjectId.isValid(cid)) return null;
-      const cat = await StockCategoryModel.findById(cid).lean();
-      if (!cat) return null;
-      const [available, claimed] = await Promise.all([
-        StockItemModel.countDocuments({ categoryId: cid, claimedBy: '' }),
-        StockItemModel.countDocuments({ categoryId: cid, claimedBy: { $ne: '' } }),
-      ]);
-      return formatCategory(cat, available, claimed);
+    const sb = getClient();
+    if (sb && UUID_RE.test(cid)) {
+      const { data: cat, error } = await sb
+        .from('stock_categories')
+        .select('*')
+        .eq('id', cid)
+        .maybeSingle();
+      if (!error) {
+        if (!cat) return null;
+        const [{ count: available }, { count: claimed }] = await Promise.all([
+          sb.from('stock_items').select('id', { count: 'exact', head: true }).eq('category_id', cid).eq('claimed_by', ''),
+          sb.from('stock_items').select('id', { count: 'exact', head: true }).eq('category_id', cid).neq('claimed_by', ''),
+        ]);
+        return formatCategory(cat, available || 0, claimed || 0);
+      }
+      if (isTableMissingError(error)) warnMissingTableOnce(error);
     }
 
     const cat = memCategories.get(cid);
@@ -212,20 +197,27 @@ const StockRepo = {
     return formatCategory(cat, available, claimed);
   },
 
-  async createCategory({ name, referCost = 1, description = '' }) {
+  async createCategory({ name, referCost = 1, description = 'Instant use only' }) {
     const cleanName = String(name || '').trim().slice(0, 80);
     const cleanCost = Math.max(1, Math.min(1000, Math.floor(Number(referCost) || 1)));
-    const cleanDesc = String(description || '').trim().slice(0, 300);
+    const cleanDesc = String(description || 'Instant use only').trim().slice(0, 300) || 'Instant use only';
     if (!cleanName) throw new Error('Stock name required');
 
-    if (isDbConnected()) {
-      const created = await StockCategoryModel.create({
-        name: cleanName,
-        referCost: cleanCost,
-        description: cleanDesc,
-        active: true,
-      });
-      return formatCategory(created, 0, 0);
+    const sb = getClient();
+    if (sb) {
+      const { data, error } = await sb
+        .from('stock_categories')
+        .insert({
+          name: cleanName,
+          refer_cost: cleanCost,
+          description: cleanDesc,
+          active: true,
+        })
+        .select('*')
+        .single();
+      if (!error) return formatCategory(data, 0, 0);
+      if (isTableMissingError(error)) warnMissingTableOnce(error);
+      else throw error;
     }
 
     const id = makeMemId();
@@ -246,10 +238,14 @@ const StockRepo = {
     const cleanCost = Math.max(1, Math.min(1000, Math.floor(Number(referCost) || 1)));
     if (!cid) return null;
 
-    if (isDbConnected()) {
-      if (!mongoose.Types.ObjectId.isValid(cid)) return null;
-      await StockCategoryModel.findByIdAndUpdate(cid, { $set: { referCost: cleanCost } });
-      return this.getCategory(cid);
+    const sb = getClient();
+    if (sb && UUID_RE.test(cid)) {
+      const { error } = await sb
+        .from('stock_categories')
+        .update({ refer_cost: cleanCost })
+        .eq('id', cid);
+      if (!error) return this.getCategory(cid);
+      if (isTableMissingError(error)) warnMissingTableOnce(error);
     }
 
     const cat = memCategories.get(cid);
@@ -262,11 +258,11 @@ const StockRepo = {
     const cid = String(id || '').trim();
     if (!cid) return false;
 
-    if (isDbConnected()) {
-      if (!mongoose.Types.ObjectId.isValid(cid)) return false;
-      const deleted = await StockCategoryModel.findByIdAndDelete(cid);
-      await StockItemModel.deleteMany({ categoryId: cid, claimedBy: '' });
-      return Boolean(deleted);
+    const sb = getClient();
+    if (sb && UUID_RE.test(cid)) {
+      const { error } = await sb.from('stock_categories').delete().eq('id', cid);
+      if (!error) return true;
+      if (isTableMissingError(error)) warnMissingTableOnce(error);
     }
 
     const existed = memCategories.delete(cid);
@@ -290,19 +286,34 @@ const StockRepo = {
       return { added: 0, totalAvailable: cat ? cat.availableCount : 0 };
     }
 
-    if (isDbConnected()) {
-      const docs = cleanList.map((payload) => ({
-        categoryId: cid,
+    const sb = getClient();
+    if (sb && UUID_RE.test(cid)) {
+      const rows = cleanList.map((payload) => ({
+        category_id: cid,
         payload,
-        claimedBy: '',
-        claimedAt: null,
+        claimed_by: '',
       }));
-      await StockItemModel.insertMany(docs);
-      const totalAvailable = await StockItemModel.countDocuments({
-        categoryId: cid,
-        claimedBy: '',
-      });
-      return { added: docs.length, totalAvailable };
+      const CHUNK = 200;
+      let missing = false;
+      for (let i = 0; i < rows.length; i += CHUNK) {
+        const { error } = await sb.from('stock_items').insert(rows.slice(i, i + CHUNK));
+        if (error) {
+          if (isTableMissingError(error)) {
+            warnMissingTableOnce(error);
+            missing = true;
+            break;
+          }
+          throw error;
+        }
+      }
+      if (!missing) {
+        const { count } = await sb
+          .from('stock_items')
+          .select('id', { count: 'exact', head: true })
+          .eq('category_id', cid)
+          .eq('claimed_by', '');
+        return { added: rows.length, totalAvailable: Number(count || 0) };
+      }
     }
 
     for (const payload of cleanList) {
@@ -324,20 +335,56 @@ const StockRepo = {
     const uid = String(tgUserId || '').trim();
     if (!cid || !uid) return null;
 
-    if (isDbConnected()) {
-      const claimed = await StockItemModel.findOneAndUpdate(
-        { categoryId: cid, claimedBy: '' },
-        { $set: { claimedBy: uid, claimedAt: new Date() } },
-        { sort: { createdAt: 1 }, new: true }
-      ).lean();
-      if (!claimed) return null;
-      return {
-        id: String(claimed._id),
-        categoryId: String(claimed.categoryId),
-        payload: String(claimed.payload),
-        claimedBy: String(claimed.claimedBy),
-        claimedAt: claimed.claimedAt ? new Date(claimed.claimedAt) : new Date(),
-      };
+    const sb = getClient();
+    if (sb && UUID_RE.test(cid)) {
+      // Atomic RPC claim (prevents double-claim under concurrency)
+      const { data: rpcRows, error: rpcErr } = await sb.rpc('claim_stock_item', {
+        p_category_id: cid,
+        p_user_id: uid,
+      });
+
+      if (!rpcErr) {
+        const row = Array.isArray(rpcRows) ? rpcRows[0] : rpcRows;
+        if (!row) return null;
+        return {
+          id: String(row.id),
+          categoryId: String(row.category_id),
+          payload: String(row.payload),
+          claimedBy: String(row.claimed_by),
+          claimedAt: row.claimed_at ? new Date(row.claimed_at) : new Date(),
+        };
+      }
+
+      if (isTableMissingError(rpcErr)) {
+        warnMissingTableOnce(rpcErr);
+      } else {
+        // Fallback guarded update if RPC function hasn't been created yet
+        const { data: candidate } = await sb
+          .from('stock_items')
+          .select('id')
+          .eq('category_id', cid)
+          .eq('claimed_by', '')
+          .order('created_at', { ascending: true })
+          .limit(1)
+          .maybeSingle();
+
+        if (!candidate) return null;
+        const { data: updated, error: updErr } = await sb
+          .from('stock_items')
+          .update({ claimed_by: uid, claimed_at: new Date().toISOString() })
+          .eq('id', candidate.id)
+          .eq('claimed_by', '')
+          .select('*')
+          .maybeSingle();
+        if (updErr || !updated) return null;
+        return {
+          id: String(updated.id),
+          categoryId: String(updated.category_id),
+          payload: String(updated.payload),
+          claimedBy: String(updated.claimed_by),
+          claimedAt: updated.claimed_at ? new Date(updated.claimed_at) : new Date(),
+        };
+      }
     }
 
     const found = memItems.find((item) => item.categoryId === cid && !item.claimedBy);
@@ -355,8 +402,6 @@ const StockRepo = {
 };
 
 module.exports = {
-  StockCategoryModel,
-  StockItemModel,
   StockRepo,
   parseStockJsonItems,
 };

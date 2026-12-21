@@ -1,96 +1,71 @@
-const mongoose = require('mongoose');
+const {
+  getSupabase,
+  isSupabaseConfigured,
+  isTableMissingError,
+  warnMissingTableOnce,
+} = require('../config/supabase');
 
-const walletSchema = new mongoose.Schema(
-  {
-    telegramUserId: {
-      type: String,
-      required: true,
-      unique: true,
-      index: true,
-      trim: true,
-    },
-    balance: {
-      type: Number,
-      default: 0,
-      min: 0,
-    },
-    totalDeposited: {
-      type: Number,
-      default: 0,
-    },
-    totalOrders: {
-      type: Number,
-      default: 0,
-    },
-  },
-  { timestamps: true }
-);
-
-const walletTxnSchema = new mongoose.Schema(
-  {
-    telegramUserId: {
-      type: String,
-      required: true,
-      index: true,
-      trim: true,
-    },
-    type: {
-      type: String,
-      enum: ['CREDIT', 'DEBIT'],
-      required: true,
-    },
-    amount: {
-      type: Number,
-      required: true,
-    },
-    utr: {
-      type: String,
-      unique: true,
-      sparse: true,
-      trim: true,
-    },
-    orderId: {
-      type: String,
-      default: '',
-    },
-    description: {
-      type: String,
-      default: '',
-    },
-  },
-  { timestamps: true }
-);
-
-let WalletModel;
-let WalletTxnModel;
-try {
-  WalletModel = mongoose.model('Wallet', walletSchema);
-} catch (e) {
-  WalletModel = mongoose.models.Wallet;
-}
-try {
-  WalletTxnModel = mongoose.model('WalletTransaction', walletTxnSchema);
-} catch (e) {
-  WalletTxnModel = mongoose.models.WalletTransaction;
-}
-
-// In-memory fallback if MongoDB is disconnected
 const memWallets = new Map();
 const memTxns = [];
 const claimedUtrs = new Set();
 
 const normUid = (tgUserId) => String(tgUserId || 'default').trim() || 'default';
 
+function getClient() {
+  if (!isSupabaseConfigured()) return null;
+  return getSupabase();
+}
+
+function formatWallet(row) {
+  if (!row) return null;
+  return {
+    telegramUserId: String(row.telegram_user_id ?? row.telegramUserId ?? 'default'),
+    balance: Number(row.balance ?? 0),
+    totalDeposited: Number(row.total_deposited ?? row.totalDeposited ?? 0),
+    totalOrders: Number(row.total_orders ?? row.totalOrders ?? 0),
+    createdAt: row.created_at || row.createdAt || null,
+    updatedAt: row.updated_at || row.updatedAt || null,
+  };
+}
+
+function formatTxn(row) {
+  if (!row) return null;
+  return {
+    _id: String(row.id ?? row._id ?? ''),
+    telegramUserId: String(row.telegram_user_id ?? row.telegramUserId ?? ''),
+    type: String(row.type || 'CREDIT'),
+    amount: Number(row.amount ?? 0),
+    utr: row.utr || '',
+    orderId: String(row.order_id ?? row.orderId ?? ''),
+    description: String(row.description || ''),
+    createdAt: row.created_at || row.createdAt || new Date().toISOString(),
+  };
+}
+
 const WalletRepo = {
   async getWallet(tgUserId) {
     const uid = normUid(tgUserId);
-    if (mongoose.connection.readyState === 1) {
-      let w = await WalletModel.findOne({ telegramUserId: uid });
-      if (!w) {
-        w = await WalletModel.create({ telegramUserId: uid, balance: 0 });
+    const sb = getClient();
+    if (sb) {
+      const { data, error } = await sb
+        .from('wallets')
+        .select('*')
+        .eq('telegram_user_id', uid)
+        .maybeSingle();
+      if (!error) {
+        if (!data) {
+          const { data: created } = await sb
+            .from('wallets')
+            .upsert({ telegram_user_id: uid, balance: 0, total_deposited: 0, total_orders: 0 }, { onConflict: 'telegram_user_id' })
+            .select('*')
+            .maybeSingle();
+          return formatWallet(created || { telegram_user_id: uid, balance: 0, total_deposited: 0, total_orders: 0 });
+        }
+        return formatWallet(data);
       }
-      return w;
+      if (isTableMissingError(error)) warnMissingTableOnce(error);
     }
+
     if (!memWallets.has(uid)) {
       memWallets.set(uid, { telegramUserId: uid, balance: 0, totalDeposited: 0, totalOrders: 0 });
     }
@@ -99,18 +74,34 @@ const WalletRepo = {
 
   async getTransactions(tgUserId, limit = 20) {
     const uid = normUid(tgUserId);
-    if (mongoose.connection.readyState === 1) {
-      return await WalletTxnModel.find({ telegramUserId: uid }).sort({ createdAt: -1 }).limit(limit);
+    const lim = Math.max(1, Number(limit || 20));
+    const sb = getClient();
+    if (sb) {
+      const { data, error } = await sb
+        .from('wallet_transactions')
+        .select('*')
+        .eq('telegram_user_id', uid)
+        .order('created_at', { ascending: false })
+        .limit(lim);
+      if (!error) return (data || []).map(formatTxn);
+      if (isTableMissingError(error)) warnMissingTableOnce(error);
     }
-    return memTxns.filter((t) => t.telegramUserId === uid).slice(0, limit);
+    return memTxns.filter((t) => t.telegramUserId === uid).slice(0, lim);
   },
 
   async isUtrClaimed(utr) {
     const cleanUtr = String(utr || '').trim();
     if (!cleanUtr) return false;
-    if (mongoose.connection.readyState === 1) {
-      const exists = await WalletTxnModel.findOne({ utr: cleanUtr });
-      return Boolean(exists);
+    const sb = getClient();
+    if (sb) {
+      const { data, error } = await sb
+        .from('wallet_transactions')
+        .select('id')
+        .eq('utr', cleanUtr)
+        .limit(1)
+        .maybeSingle();
+      if (!error) return Boolean(data);
+      if (isTableMissingError(error)) warnMissingTableOnce(error);
     }
     return claimedUtrs.has(cleanUtr);
   },
@@ -118,24 +109,19 @@ const WalletRepo = {
   async findByUtr(utr) {
     const cleanUtr = String(utr || '').replace(/\s+/g, '').trim();
     if (!cleanUtr) return null;
-    if (mongoose.connection.readyState === 1) {
-      let txn = await WalletTxnModel.findOne({ utr: cleanUtr }).lean();
-      if (!txn) {
-        const escaped = cleanUtr.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-        const re = new RegExp(escaped, 'i');
-        txn = await WalletTxnModel.findOne({
-          type: 'CREDIT',
-          $or: [{ utr: re }, { description: re }],
-        })
-          .sort({ createdAt: -1 })
-          .lean();
+    const sb = getClient();
+    if (sb) {
+      const { data, error } = await sb
+        .from('wallet_transactions')
+        .select('*')
+        .eq('utr', cleanUtr)
+        .maybeSingle();
+      if (!error && data) {
+        const wallet = await this.getWallet(data.telegram_user_id);
+        return { txn: formatTxn(data), wallet };
       }
-      if (!txn) return null;
-      const wallet = await this.getWallet(txn.telegramUserId);
-      return {
-        txn,
-        wallet: wallet?.toObject ? wallet.toObject() : wallet,
-      };
+      if (error && isTableMissingError(error)) warnMissingTableOnce(error);
+      if (!error) return null;
     }
 
     const lower = cleanUtr.toLowerCase();
@@ -152,36 +138,43 @@ const WalletRepo = {
     return { txn, wallet };
   },
 
-  async creditByUtr(tgUserId, amount, utr, description = 'BharatPe Wallet Recharge') {
+  async creditByUtr(tgUserId, amount, utr, description = 'Wallet Credit') {
     const uid = normUid(tgUserId);
     const amt = Number(amount || 0);
     const cleanUtr = String(utr || '').trim();
-    if (amt <= 0 || !cleanUtr) {
-      return { success: false, error: 'Invalid amount or UTR' };
-    }
+    if (amt <= 0 || !cleanUtr) return { success: false, error: 'Invalid amount or UTR' };
 
-    if (mongoose.connection.readyState === 1) {
-      try {
-        await WalletTxnModel.create({
-          telegramUserId: uid,
-          type: 'CREDIT',
-          amount: amt,
-          utr: cleanUtr,
-          description,
-        });
-      } catch (err) {
-        if (err && err.code === 11000) {
+    const sb = getClient();
+    if (sb) {
+      const { error: txErr } = await sb.from('wallet_transactions').insert({
+        telegram_user_id: uid,
+        type: 'CREDIT',
+        amount: amt,
+        utr: cleanUtr,
+        description,
+      });
+      if (txErr) {
+        if (String(txErr.code) === '23505') {
           return { success: false, error: 'This payment (UTR) has already been claimed.' };
         }
-        throw err;
+        if (isTableMissingError(txErr)) warnMissingTableOnce(txErr);
+        else throw txErr;
+      } else {
+        const cur = await this.getWallet(uid);
+        const nextBal = Math.round((cur.balance + amt) * 100) / 100;
+        const nextDep = Math.round((cur.totalDeposited + amt) * 100) / 100;
+        await sb.from('wallets').upsert(
+          {
+            telegram_user_id: uid,
+            balance: nextBal,
+            total_deposited: nextDep,
+            total_orders: cur.totalOrders,
+            updated_at: new Date().toISOString(),
+          },
+          { onConflict: 'telegram_user_id' }
+        );
+        return { success: true, balance: nextBal };
       }
-
-      const wallet = await WalletModel.findOneAndUpdate(
-        { telegramUserId: uid },
-        { $inc: { balance: amt, totalDeposited: amt } },
-        { returnDocument: 'after', upsert: true }
-      );
-      return { success: true, balance: wallet.balance };
     }
 
     if (claimedUtrs.has(cleanUtr)) {
@@ -205,40 +198,53 @@ const WalletRepo = {
   async deductOrderFee(tgUserId, fee = 0, orderId = '') {
     const uid = normUid(tgUserId);
     const amt = Math.max(0, Number(fee ?? 0));
-
-    if (mongoose.connection.readyState === 1) {
+    const sb = getClient();
+    if (sb) {
       if (orderId) {
-        const existing = await WalletTxnModel.findOne({ orderId: String(orderId), type: 'DEBIT' });
+        const { data: existing } = await sb
+          .from('wallet_transactions')
+          .select('id')
+          .eq('order_id', String(orderId))
+          .eq('type', 'DEBIT')
+          .limit(1)
+          .maybeSingle();
         if (existing) {
           const w = await this.getWallet(uid);
           return { success: true, balance: w.balance, alreadyCharged: true };
         }
       }
-      const query = amt > 0 ? { telegramUserId: uid, balance: { $gte: amt } } : { telegramUserId: uid };
-      const updated = await WalletModel.findOneAndUpdate(
-        query,
-        { $inc: { balance: -amt, totalOrders: 1 } },
-        { returnDocument: 'after', upsert: amt === 0 }
-      );
-      if (!updated) {
+      const cur = await this.getWallet(uid);
+      if (cur.balance < amt) {
         return { success: false, error: 'Insufficient wallet balance' };
       }
-      if (amt > 0) {
-        await WalletTxnModel.create({
-          telegramUserId: uid,
-          type: 'DEBIT',
-          amount: amt,
-          orderId: String(orderId || ''),
-          description: orderId ? `Order Fee (#${orderId})` : 'Order Fee',
-        });
+      const nextBal = Math.round((cur.balance - amt) * 100) / 100;
+      const { error } = await sb.from('wallets').upsert(
+        {
+          telegram_user_id: uid,
+          balance: nextBal,
+          total_deposited: cur.totalDeposited,
+          total_orders: cur.totalOrders + 1,
+          updated_at: new Date().toISOString(),
+        },
+        { onConflict: 'telegram_user_id' }
+      );
+      if (!error) {
+        if (amt > 0) {
+          await sb.from('wallet_transactions').insert({
+            telegram_user_id: uid,
+            type: 'DEBIT',
+            amount: amt,
+            order_id: String(orderId || ''),
+            description: orderId ? `Order Fee (#${orderId})` : 'Order Fee',
+          });
+        }
+        return { success: true, balance: nextBal };
       }
-      return { success: true, balance: updated.balance };
+      if (isTableMissingError(error)) warnMissingTableOnce(error);
     }
 
     const w = await this.getWallet(uid);
-    if (w.balance < amt) {
-      return { success: false, error: 'Insufficient wallet balance' };
-    }
+    if (w.balance < amt) return { success: false, error: 'Insufficient wallet balance' };
     w.balance -= amt;
     w.totalOrders += 1;
     memTxns.unshift({
@@ -255,20 +261,31 @@ const WalletRepo = {
   async refundOrderFee(tgUserId, fee = 0, reason = 'Order Failed Refund') {
     const uid = normUid(tgUserId);
     const amt = Number(fee || 0);
-
-    if (mongoose.connection.readyState === 1) {
-      const updated = await WalletModel.findOneAndUpdate(
-        { telegramUserId: uid },
-        { $inc: { balance: amt, totalOrders: -1 } },
-        { returnDocument: 'after' }
+    const sb = getClient();
+    if (sb) {
+      const cur = await this.getWallet(uid);
+      const nextBal = Math.round((cur.balance + amt) * 100) / 100;
+      const nextOrders = Math.max(0, cur.totalOrders - 1);
+      const { error } = await sb.from('wallets').upsert(
+        {
+          telegram_user_id: uid,
+          balance: nextBal,
+          total_deposited: cur.totalDeposited,
+          total_orders: nextOrders,
+          updated_at: new Date().toISOString(),
+        },
+        { onConflict: 'telegram_user_id' }
       );
-      await WalletTxnModel.create({
-        telegramUserId: uid,
-        type: 'CREDIT',
-        amount: amt,
-        description: reason,
-      });
-      return { success: true, balance: updated?.balance || 0 };
+      if (!error) {
+        await sb.from('wallet_transactions').insert({
+          telegram_user_id: uid,
+          type: 'CREDIT',
+          amount: amt,
+          description: reason,
+        });
+        return { success: true, balance: nextBal };
+      }
+      if (isTableMissingError(error)) warnMissingTableOnce(error);
     }
 
     const w = await this.getWallet(uid);
@@ -286,38 +303,42 @@ const WalletRepo = {
   async adminAdjustBalance(tgUserId, delta, reason = '') {
     const uid = normUid(tgUserId);
     const num = Math.round(Number(delta || 0) * 100) / 100;
-    if (!uid || !num || isNaN(num)) {
-      return { success: false, error: 'Invalid user ID or amount' };
-    }
+    if (!uid || !num || isNaN(num)) return { success: false, error: 'Invalid user ID or amount' };
 
     const isCredit = num > 0;
     const absAmt = Math.abs(num);
     const desc = reason || (isCredit ? 'Admin Wallet Credit' : 'Admin Wallet Debit');
 
-    if (mongoose.connection.readyState === 1) {
-      const current = await this.getWallet(uid);
-      const curBal = Number(current.balance || 0);
-      const actualDelta = isCredit ? absAmt : -Math.min(curBal, absAmt);
-      const nextBal = Math.round((curBal + actualDelta) * 100) / 100;
-
-      await WalletModel.findOneAndUpdate(
-        { telegramUserId: uid },
-        { $set: { balance: nextBal } },
-        { returnDocument: 'after', upsert: true }
+    const sb = getClient();
+    if (sb) {
+      const cur = await this.getWallet(uid);
+      const actualDelta = isCredit ? absAmt : -Math.min(cur.balance, absAmt);
+      const nextBal = Math.round((cur.balance + actualDelta) * 100) / 100;
+      const { error } = await sb.from('wallets').upsert(
+        {
+          telegram_user_id: uid,
+          balance: nextBal,
+          total_deposited: cur.totalDeposited,
+          total_orders: cur.totalOrders,
+          updated_at: new Date().toISOString(),
+        },
+        { onConflict: 'telegram_user_id' }
       );
-      await WalletTxnModel.create({
-        telegramUserId: uid,
-        type: isCredit ? 'CREDIT' : 'DEBIT',
-        amount: Math.abs(actualDelta),
-        description: desc,
-      });
-      return { success: true, balance: nextBal, adjusted: actualDelta };
+      if (!error) {
+        await sb.from('wallet_transactions').insert({
+          telegram_user_id: uid,
+          type: isCredit ? 'CREDIT' : 'DEBIT',
+          amount: Math.abs(actualDelta),
+          description: desc,
+        });
+        return { success: true, balance: nextBal, adjusted: actualDelta };
+      }
+      if (isTableMissingError(error)) warnMissingTableOnce(error);
     }
 
     const w = await this.getWallet(uid);
-    const curBal = Number(w.balance || 0);
-    const actualDelta = isCredit ? absAmt : -Math.min(curBal, absAmt);
-    w.balance = Math.round((curBal + actualDelta) * 100) / 100;
+    const actualDelta = isCredit ? absAmt : -Math.min(w.balance, absAmt);
+    w.balance = Math.round((w.balance + actualDelta) * 100) / 100;
     memTxns.unshift({
       telegramUserId: uid,
       type: isCredit ? 'CREDIT' : 'DEBIT',
@@ -332,53 +353,47 @@ const WalletRepo = {
     const p = Math.max(1, Number(page || 1));
     const lim = Math.max(1, Number(limit || 6));
 
-    if (mongoose.connection.readyState === 1) {
-      const filter = onlyActive
-        ? { $or: [{ totalOrders: { $gt: 0 } }, { totalDeposited: { $gt: 0 } }, { balance: { $gt: 0 } }] }
-        : {};
-      const [totalUsers, filteredCount, users, agg] = await Promise.all([
-        WalletModel.countDocuments({}),
-        onlyActive ? WalletModel.countDocuments(filter) : WalletModel.countDocuments({}),
-        WalletModel.find(filter).sort({ totalOrders: -1, updatedAt: -1 }).skip((p - 1) * lim).limit(lim).lean(),
-        WalletModel.aggregate([
-          {
-            $group: {
-              _id: null,
-              totalBalance: { $sum: '$balance' },
-              totalOrders: { $sum: '$totalOrders' },
-            },
-          },
-        ]),
-      ]);
-      const totals = agg?.[0] || { totalBalance: 0, totalOrders: 0 };
-      return {
-        users,
-        totalUsers,
-        filteredCount,
-        totalBalance: Math.round(Number(totals.totalBalance || 0) * 100) / 100,
-        totalOrders: Number(totals.totalOrders || 0),
-        page: p,
-        totalPages: Math.max(1, Math.ceil(filteredCount / lim)),
-      };
+    const sb = getClient();
+    if (sb) {
+      const { data: allRows, error } = await sb
+        .from('wallets')
+        .select('*')
+        .order('total_orders', { ascending: false })
+        .order('updated_at', { ascending: false });
+      if (!error) {
+        const all = (allRows || []).map(formatWallet);
+        const filtered = onlyActive
+          ? all.filter((u) => u.totalOrders > 0 || u.totalDeposited > 0 || u.balance > 0)
+          : all;
+        const totalBalance = Math.round(all.reduce((s, u) => s + Number(u.balance || 0), 0) * 100) / 100;
+        const totalOrders = all.reduce((s, u) => s + Number(u.totalOrders || 0), 0);
+        return {
+          users: filtered.slice((p - 1) * lim, p * lim),
+          totalUsers: all.length,
+          filteredCount: filtered.length,
+          totalBalance,
+          totalOrders,
+          page: p,
+          totalPages: Math.max(1, Math.ceil(filtered.length / lim)),
+        };
+      }
+      if (isTableMissingError(error)) warnMissingTableOnce(error);
     }
 
     const all = Array.from(memWallets.values());
     const filtered = onlyActive
       ? all.filter((u) => Number(u.totalOrders || 0) > 0 || Number(u.totalDeposited || 0) > 0 || Number(u.balance || 0) > 0)
       : all;
-    const totalUsers = all.length;
-    const filteredCount = filtered.length;
     const totalBalance = Math.round(all.reduce((s, u) => s + Number(u.balance || 0), 0) * 100) / 100;
     const totalOrders = all.reduce((s, u) => s + Number(u.totalOrders || 0), 0);
-    const users = filtered.slice((p - 1) * lim, p * lim);
     return {
-      users,
-      totalUsers,
-      filteredCount,
+      users: filtered.slice((p - 1) * lim, p * lim),
+      totalUsers: all.length,
+      filteredCount: filtered.length,
       totalBalance,
       totalOrders,
       page: p,
-      totalPages: Math.max(1, Math.ceil(filteredCount / lim)),
+      totalPages: Math.max(1, Math.ceil(filtered.length / lim)),
     };
   },
 
@@ -388,7 +403,7 @@ const WalletRepo = {
       this.getWallet(uid),
       this.getTransactions(uid, 50),
     ]);
-    const list = (txns || []).map((t) => (t.toObject ? t.toObject() : t));
+    const list = txns || [];
     const deposits = list.filter((t) => t.type === 'CREDIT');
     const debits = list.filter((t) => t.type === 'DEBIT');
     const totalSpent = Math.round(debits.reduce((s, t) => s + Number(t.amount || 0), 0) * 100) / 100;
@@ -409,73 +424,25 @@ const WalletRepo = {
 
   async bulkCreditAllUsers(amount, reason = 'Mass Admin Wallet Credit') {
     const amt = Math.round(Number(amount || 0) * 100) / 100;
-    if (amt <= 0 || isNaN(amt)) {
-      return { success: false, error: 'Invalid credit amount' };
-    }
+    if (amt <= 0 || isNaN(amt)) return { success: false, error: 'Invalid credit amount' };
 
-    if (mongoose.connection.readyState === 1) {
-      // 1. Gather all unique user IDs from WalletModel and Account
-      const walletUids = await WalletModel.distinct('telegramUserId');
-      let accountUids = [];
-      try {
-        if (mongoose.models.Account) {
-          accountUids = await mongoose.models.Account.distinct('telegramUserId');
-        }
-      } catch (e) {}
-
-      const allSet = new Set(
-        [...(walletUids || []), ...(accountUids || [])]
-          .map((id) => String(id).trim())
-          .filter(Boolean)
-      );
-
-      // Ensure any account not yet in Wallet collection has a document initialized
-      const missing = Array.from(allSet).filter((uid) => !(walletUids || []).includes(uid));
-      if (missing.length > 0) {
-        const initDocs = missing.map((uid) => ({
-          telegramUserId: uid,
-          balance: 0,
-          totalDeposited: 0,
-          totalOrders: 0,
-        }));
-        await WalletModel.insertMany(initDocs, { ordered: false }).catch(() => {});
+    const sb = getClient();
+    if (sb) {
+      const userIds = await this.getAllUserIds();
+      let modifiedCount = 0;
+      for (const uid of userIds) {
+        const res = await this.adminAdjustBalance(uid, amt, reason);
+        if (res.success) modifiedCount += 1;
       }
-
-      // 2. High-speed bulk atomic increment for all users in one query
-      const updateRes = await WalletModel.updateMany(
-        {},
-        { $inc: { balance: amt, totalDeposited: amt } }
-      );
-
-      // 3. Batch insert transaction history records
-      const now = new Date();
-      const userList = Array.from(allSet);
-      const txns = userList.map((uid) => ({
-        telegramUserId: uid,
-        type: 'CREDIT',
-        amount: amt,
-        description: reason,
-        createdAt: now,
-        updatedAt: now,
-      }));
-
-      // Insert in chunks of 500 for optimal memory and network performance
-      const CHUNK = 500;
-      for (let i = 0; i < txns.length; i += CHUNK) {
-        await WalletTxnModel.insertMany(txns.slice(i, i + CHUNK), { ordered: false }).catch(() => {});
-      }
-
-      const validTgIds = userList.filter((id) => /^\d+$/.test(id));
       return {
         success: true,
-        count: userList.length,
-        modifiedCount: updateRes.modifiedCount ?? userList.length,
+        count: userIds.length,
+        modifiedCount,
         amount: amt,
-        userIds: validTgIds,
+        userIds,
       };
     }
 
-    // In-memory fallback
     const all = Array.from(memWallets.values());
     const validTgIds = [];
     for (const w of all) {
@@ -488,33 +455,32 @@ const WalletRepo = {
         description: reason,
         createdAt: new Date().toISOString(),
       });
-      if (/^\d+$/.test(String(w.telegramUserId))) {
-        validTgIds.push(String(w.telegramUserId));
-      }
+      if (/^\d+$/.test(String(w.telegramUserId))) validTgIds.push(String(w.telegramUserId));
     }
-    return {
-      success: true,
-      count: all.length,
-      modifiedCount: all.length,
-      amount: amt,
-      userIds: validTgIds,
-    };
+    return { success: true, count: all.length, modifiedCount: all.length, amount: amt, userIds: validTgIds };
   },
 
   async getAllUserIds() {
-    if (mongoose.connection.readyState === 1) {
-      const ids = await WalletModel.distinct('telegramUserId');
-      let accIds = [];
-      try {
-        if (mongoose.models.Account) {
-          accIds = await mongoose.models.Account.distinct('telegramUserId');
+    const sb = getClient();
+    if (sb) {
+      const [wRes, aRes, vRes, bRes] = await Promise.all([
+        sb.from('wallets').select('telegram_user_id'),
+        sb.from('accounts').select('telegram_user_id'),
+        sb.from('verifications').select('telegram_user_id'),
+        sb.from('bulk_access').select('telegram_user_id'),
+      ]);
+      if (!wRes.error) {
+        const set = new Set();
+        for (const row of [...(wRes.data || []), ...(aRes.data || []), ...(vRes.data || []), ...(bRes.data || [])]) {
+          const id = String(row?.telegram_user_id || '').trim();
+          if (/^\d+$/.test(id)) set.add(id);
         }
-      } catch (e) {}
-      const combined = new Set([...(ids || []), ...(accIds || [])].map((id) => String(id).trim()).filter((id) => /^\d+$/.test(id)));
-      return Array.from(combined);
+        return Array.from(set);
+      }
+      if (isTableMissingError(wRes.error)) warnMissingTableOnce(wRes.error);
     }
     return Array.from(memWallets.keys()).map((id) => String(id).trim()).filter((id) => /^\d+$/.test(id));
   },
 };
 
-module.exports = { Wallet: WalletModel, WalletTransaction: WalletTxnModel, WalletRepo };
+module.exports = { WalletRepo };

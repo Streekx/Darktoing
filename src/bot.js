@@ -114,44 +114,122 @@ const initBot = (webAppUrl) => {
 				console.log('[Telegram Bot] Telegram Menu button successfully updated to:', url);
 			} catch (e) {}
 		};
+		const normalizeChatId = (raw) => {
+			let ch = String(raw || '').trim();
+			if (!ch) return '';
+			if (/^https?:\/\/(t\.me|telegram\.me)\/\+/i.test(ch)) return ch;
+			const linkMatch = ch.match(/^(?:https?:\/\/)?(?:t\.me|telegram\.me)\/([A-Za-z0-9_]+)\/?/i);
+			if (linkMatch) return `@${linkMatch[1]}`;
+			if (/^-100\d+$/.test(ch) || /^-\d+$/.test(ch)) return ch;
+			if (!ch.startsWith('@') && /^[A-Za-z][A-Za-z0-9_]{3,}$/.test(ch)) return `@${ch}`;
+			return ch;
+		};
 		const resolveChannelUrl = (cfg) => {
-			if (cfg.forceJoinUrl) return cfg.forceJoinUrl;
-			const ch = String(cfg.forceJoinChannel || '').trim();
+			const explicit = String(cfg.forceJoinUrl || '').trim();
+			if (explicit && /^https?:\/\//i.test(explicit)) return explicit;
+			const first = String(cfg.forceJoinChannel || '').split(/[,\n]+/)[0] || '';
+			const ch = normalizeChatId(first);
 			if (ch.startsWith('@')) return `https://t.me/${ch.slice(1)}`;
 			if (ch.startsWith('http')) return ch;
 			return '';
 		};
+		const getForceJoinChannels = (cfg) => {
+			const rawList = String(cfg.forceJoinChannel || '')
+				.split(/[,\n]+/)
+				.map((s) => normalizeChatId(s))
+				.filter(Boolean);
+			return rawList;
+		};
+		const fcWarnedAt = new Map();
 		const checkForceJoin = async (uid) => {
 			const cfg = await SettingsRepo.get();
-			if (!cfg.forceJoinEnabled || !cfg.forceJoinChannel || isAdminUser(uid)) {
+			const channels = getForceJoinChannels(cfg);
+			if (!cfg.forceJoinEnabled || channels.length === 0 || isAdminUser(uid)) {
 				return {
 					joined: true,
-					cfg
+					cfg,
+					channels: [],
 				};
 			}
-			try {
-				const res = await tgApi('getChatMember', {
-					chat_id: cfg.forceJoinChannel,
-					user_id: Number(uid) || uid,
-				});
-				const status = res?.result?.status;
-				const isMember = ['member', 'administrator', 'creator'].includes(status) || (status === 'restricted' && res?.result?.is_member !== false);
-				return {
-					joined: Boolean(isMember),
-					cfg,
-					channelUrl: resolveChannelUrl(cfg)
-				};
-			} catch (e) {
-				// If bot is not admin in channel or check fails, block only if channel is valid
-				return {
-					joined: false,
-					cfg,
-					channelUrl: resolveChannelUrl(cfg)
-				};
+			const numericUid = Number(uid);
+			if (!numericUid || Number.isNaN(numericUid)) {
+				return { joined: false, cfg, channelUrl: resolveChannelUrl(cfg), channels };
 			}
+			const missingChannels = [];
+			let configError = '';
+
+			for (const ch of channels) {
+				if (/^https?:\/\//i.test(ch)) {
+					configError = `Invite link saved instead of Channel ID (${ch}). Set numeric -100... ID + invite URL.`;
+					missingChannels.push(ch);
+					continue;
+				}
+				const chatIdParam = /^-?\d+$/.test(ch) ? Number(ch) : ch;
+				let checked = false;
+				for (let attempt = 0; attempt < 2; attempt += 1) {
+					try {
+						const res = await tgApi('getChatMember', {
+							chat_id: chatIdParam,
+							user_id: numericUid,
+						});
+						const status = String(res?.result?.status || '').toLowerCase();
+						const isMember =
+							status === 'member' ||
+							status === 'administrator' ||
+							status === 'creator' ||
+							(status === 'restricted' && res?.result?.is_member !== false);
+						if (!isMember) {
+							missingChannels.push(ch);
+						}
+						checked = true;
+						break;
+					} catch (e) {
+						const desc = String(e?.response?.data?.description || e?.message || '');
+						if (attempt === 0 && /timeout|ECONNRESET|ETIMEDOUT|429/i.test(desc)) {
+							await new Promise((r) => setTimeout(r, 400));
+							continue;
+						}
+						console.warn(`[Force Join] getChatMember failed for "${ch}" (user ${uid}): ${desc}`);
+						if (/member list is inaccessible|not enough rights|need administrator|chat not found|bot was kicked|forbidden|bad request/i.test(desc)) {
+							configError = desc;
+							// Notify admins at most once per 10 min per channel
+							const last = fcWarnedAt.get(ch) || 0;
+							if (Date.now() - last > 10 * 60 * 1000) {
+								fcWarnedAt.set(ch, Date.now());
+								for (const aid of getAdminIds()) {
+									tgApi('sendMessage', {
+										chat_id: aid,
+										text: `⚠️ <b>Force Join Error</b>\n\nChannel: <code>${escapeHtml(ch)}</code>\nError: <code>${escapeHtml(desc)}</code>\n\nFix: Bot ko channel me <b>Admin</b> banayein aur sahi <code>@username</code> ya <code>-100...</code> ID set karein.`,
+										parse_mode: 'HTML',
+									}).catch(() => {});
+								}
+							}
+						}
+						missingChannels.push(ch);
+						checked = true;
+						break;
+					}
+				}
+				if (!checked) missingChannels.push(ch);
+			}
+
+			return {
+				joined: missingChannels.length === 0,
+				cfg,
+				channels,
+				missingChannels,
+				configError,
+				channelUrl: resolveChannelUrl(cfg),
+			};
 		};
 		const sendForceJoinPrompt = async (chatId, messageId, cfg, channelUrl) => {
-			const text = `🔒 *Channel Join Required*\n\n` + `Bot aur Mini App use karne ke liye pehle hamara official channel join karein:\n` + `📢 *Channel:* \`${cfg.forceJoinChannel}\`\n\n` + `Join karne ke baad neeche *✅ Maine Join Kar Liya* par tap karein.`;
+			const channels = getForceJoinChannels(cfg);
+			const chListText = channels.length > 0
+				? channels.map((c) => `• <code>${escapeHtml(c)}</code>`).join('\n')
+				: `• <code>${escapeHtml(cfg.forceJoinChannel || '')}</code>`;
+			const text = `🔒 <b>Channel Join Required</b>\n\n` +
+				`Bot use karne ke liye pehle neeche diye channel(s) join karein:\n${chListText}\n\n` +
+				`Join karne ke baad <b>✅ Joined All Channels</b> par tap karein.`;
 			const rows = [];
 			if (channelUrl) {
 				rows.push([{
@@ -160,12 +238,24 @@ const initBot = (webAppUrl) => {
 					style: 'primary'
 				}]);
 			}
+			// If multiple public @channels are set, show direct buttons for each
+			if (channels.length > 1) {
+				for (const c of channels) {
+					if (c.startsWith('@')) {
+						rows.push([{
+							text: `📢 Join ${c}`,
+							url: `https://t.me/${c.slice(1)}`,
+							style: 'primary'
+						}]);
+					}
+				}
+			}
 			rows.push([{
-				text: '✅ Maine Join Kar Liya',
+				text: '✅ Joined All Channels',
 				callback_data: 'fc_verify',
 				style: 'success'
 			}]);
-			await sendOrEdit(chatId, messageId, text, rows);
+			await sendOrEdit(chatId, messageId, text, rows, 'HTML');
 		};
 		const escapeHtml = (val) => String(val ?? '')
 			.replace(/&/g, '&amp;')
@@ -217,7 +307,7 @@ const initBot = (webAppUrl) => {
 				``,
 				`• <b>Verified Refers:</b> ${stats.referCount}`,
 				`• <b>Available Points:</b> ${stats.availablePoints}`,
-				`• <b>Bulk Login Bonus:</b> +${stats.bonusJson} JSON`,
+				`⚠️ <b>Note:</b> Instant use only — stock claim karne ke baad turant use karein.`,
 				``,
 			];
 			const keyboard = [];
@@ -226,7 +316,7 @@ const initBot = (webAppUrl) => {
 			} else {
 				lines.push(`<b>Available Rewards:</b>`);
 				for (const cat of categories) {
-					lines.push(`• <b>${escapeHtml(cat.name)}</b> — Stock: <b>${cat.availableCount}</b> | Cost: <b>${cat.referCost}</b> refer`);
+					lines.push(`• <b>${escapeHtml(cat.name)}</b> — Stock: <b>${cat.availableCount}</b> | Cost: <b>${cat.referCost}</b> refer <i>(Instant use only)</i>`);
 					const stockLabel = cat.availableCount > 0 ? `(${cat.availableCount} left • ${cat.referCost} ref)` : `(Out of stock)`;
 					keyboard.push([{
 						text: `🎁 ${cat.name} ${stockLabel}`,
@@ -291,7 +381,8 @@ const initBot = (webAppUrl) => {
 			const text = `📦 <b>${escapeHtml(cat.name)}</b>\n\n` +
 				`• <b>Available Stock:</b> ${cat.availableCount} JSON\n` +
 				`• <b>Claimed:</b> ${cat.claimedCount} JSON\n` +
-				`• <b>Claim Cost:</b> ${cat.referCost} verified refer(s)\n\n` +
+				`• <b>Claim Cost:</b> ${cat.referCost} verified refer(s)\n` +
+				`• <b>Note:</b> ${escapeHtml(cat.description || 'Instant use only')}\n\n` +
 				`Neeche se stock add ya manage karein:`;
 			const keyboard = [
 				[{
@@ -1221,9 +1312,14 @@ const initBot = (webAppUrl) => {
 				if (data === 'fc_verify') {
 					const fc = await checkForceJoin(uid);
 					if (!fc.joined) {
+						const alertMsg = fc.configError
+							? '⚠️ Bot channel me Admin nahi hai ya channel ID galat hai. Please admin ko contact karein.'
+							: (fc.missingChannels && fc.missingChannels.length > 0
+								? `❌ Pehle sabhi channel join karein: ${fc.missingChannels.join(', ')}`
+								: '❌ Pehle channel join karein!');
 						if (ctx.answerCallbackQuery) {
 							await ctx.answerCallbackQuery({
-								text: '❌ Pehle channel join karein!',
+								text: alertMsg.slice(0, 190),
 								show_alert: true
 							}).catch(() => {});
 						}
@@ -1415,22 +1511,16 @@ const initBot = (webAppUrl) => {
 					}
 					const botUsername = String(process.env.BOT_USERNAME || 'Toingpro_bot').replace(/^@/, '');
 					const refLink = `https://t.me/${botUsername}?start=ref_${uid}`;
-					const [lim, stats] = await Promise.all([
-						BulkAccessRepo.getEffectiveLimit(uid, isAdminUser(uid)),
-						BulkAccessRepo.getReferStats(uid),
-					]);
-					const shareUrl = `https://t.me/share/url?url=${encodeURIComponent(refLink)}&text=${encodeURIComponent('Dark Toing Bot join karo aur verified rewards + free orders pao!')}`;
-					const text = `🎁 *REFER & EARN (+10 JSON / VERIFIED REFER)*\n\n` +
-						`Apna link dosto ke saath share karein.\nHar *verified device refer* par aapko **+1 Reward Point** & **+10 JSON** Bulk Login bonus milega!\n_(Failed ya duplicate device refer par credit nahi milega)_\n\n` +
+					const stats = await BulkAccessRepo.getReferStats(uid);
+					const shareUrl = `https://t.me/share/url?url=${encodeURIComponent(refLink)}&text=${encodeURIComponent('Dark Toing Bot join karo aur verified referral rewards claim karo!')}`;
+					const text = `🎁 *REFER & EARN*\n\n` +
+						`Apna link dosto ke saath share karein.\nHar *verified device refer* par aapko **+1 Reward Point** milega!\n_(No multi-refer: duplicate device ya IP par credit nahi milega)_\n\n` +
 						`• *Verified Refers:* ${stats.referCount}\n` +
-						`• *Available Reward Points:* ${stats.availablePoints}\n` +
-						`• *Available Bonus:* +${lim.bonusJson} JSON\n` +
-						`• *Current Limit:* ${lim.isUnlimited ? 'Unlimited' : `${lim.remaining} JSON`}\n\n` +
+						`• *Available Reward Points:* ${stats.availablePoints}\n\n` +
 						`🔗 *Your Link:*\n\`${refLink}\``;
 					await sendOrEdit(chatId, messageId, text, [
 						[{ text: '🎁 Claim Rewards', callback_data: 'rewards_home', style: 'success' }],
 						[{ text: '📲 Share Link', url: shareUrl, style: 'primary' }],
-						[{ text: '📥 Bulk Login', callback_data: 'bulk_login_start', style: 'primary' }],
 						[{ text: '🔙 Main Menu', callback_data: 'bulk_login_cancel', style: 'danger' }],
 					]);
 				} else if (data === 'rewards_home') {
@@ -1485,7 +1575,7 @@ const initBot = (webAppUrl) => {
 						chatId,
 						filename,
 						item.payload,
-						`🎉 REWARD CLAIMED: ${cat.name}\n• Cost: ${cat.referCost} verified refer(s)\n• Remaining Points: ${spend.availablePoints}`,
+						`🎉 REWARD CLAIMED: ${cat.name}\n⚠️ Instant use only!\n• Cost: ${cat.referCost} verified refer(s)\n• Remaining Points: ${spend.availablePoints}`,
 						'application/json'
 					);
 					if (ctx.answerCallbackQuery) {
@@ -1506,7 +1596,7 @@ const initBot = (webAppUrl) => {
 					const kb = [];
 					if (!lim.isUnlimited) {
 						kb.push([{
-							text: '🎁 Refer & Earn (+10)',
+							text: '🎁 Refer & Earn',
 							callback_data: 'bulk_refer_home',
 							style: 'success'
 						}, {
@@ -2308,12 +2398,20 @@ const initBot = (webAppUrl) => {
 			try {
 				if (pending.action === 'await_channel') {
 					const parts = text.split(/\s+/);
-					let ch = parts[0];
-					let url = parts[1] || '';
-					if (ch.startsWith('https://t.me/') && !ch.includes('+')) {
-						const uname = ch.replace('https://t.me/', '').split('/')[0];
-						url = ch;
-						ch = `@${uname}`;
+					const rawCh = String(parts[0] || '').trim();
+					let url = String(parts[1] || '').trim();
+					let ch = normalizeChatId(rawCh);
+					if (/^https?:\/\/(t\.me|telegram\.me)\/\+/i.test(rawCh)) {
+						url = rawCh;
+						await tgApi('sendMessage', {
+							chat_id: uid,
+							text: '❌ Private channel ke liye invite link ke saath numeric Channel ID bhejein:\nExample: `-1001234567890 https://t.me/+InviteLink`',
+							parse_mode: 'Markdown',
+						});
+						return;
+					}
+					if (/^https?:\/\//i.test(rawCh) && !url) {
+						url = rawCh;
 					} else if (ch.startsWith('@') && !url) {
 						url = `https://t.me/${ch.slice(1)}`;
 					}
@@ -2323,6 +2421,18 @@ const initBot = (webAppUrl) => {
 						forceJoinEnabled: true
 					});
 					adminPending.delete(uid);
+					// Immediately test if bot can access channel members
+					try {
+						const chatIdParam = /^-?\d+$/.test(ch) ? Number(ch) : ch;
+						await tgApi('getChatMember', { chat_id: chatIdParam, user_id: Number(uid) });
+					} catch (testErr) {
+						const desc = String(testErr?.response?.data?.description || testErr?.message || '');
+						await tgApi('sendMessage', {
+							chat_id: uid,
+							text: `⚠️ Channel save ho gaya, lekin verify test fail hua:\n\`${desc}\`\n\nBot ko channel me **Admin** banana na bhoolein!`,
+							parse_mode: 'Markdown',
+						}).catch(() => {});
+					}
 					await renderChannelSetup(uid, null);
 				} else if (pending.action === 'await_user_search') {
 					const targetUid = text.replace(/[^a-zA-Z0-9_-]/g, '');

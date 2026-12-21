@@ -1,30 +1,11 @@
-const mongoose = require('mongoose');
-
-const verificationSchema = new mongoose.Schema(
-  {
-    telegramUserId: { type: String, required: true, unique: true, index: true, trim: true },
-    deviceHash: { type: String, default: '', index: true, trim: true },
-    ipHash: { type: String, default: '', index: true, trim: true },
-    userAgent: { type: String, default: '' },
-    status: { type: String, enum: ['verified', 'failed'], default: 'failed', index: true },
-    failReason: {
-      type: String,
-      enum: ['', 'DUPLICATE_DEVICE', 'DUPLICATE_IP'],
-      default: '',
-    },
-    verifiedAt: { type: Date, default: null },
-  },
-  { timestamps: true }
-);
-
-const VerificationModel =
-  mongoose.models.Verification || mongoose.model('Verification', verificationSchema);
+const {
+  getSupabase,
+  isSupabaseConfigured,
+  isTableMissingError,
+  warnMissingTableOnce,
+} = require('../config/supabase');
 
 const memByUser = new Map();
-
-function isDbConnected() {
-  return mongoose.connection && mongoose.connection.readyState === 1;
-}
 
 function normalizeUserId(tgUserId) {
   return String(tgUserId || '').trim();
@@ -34,27 +15,38 @@ function normalizeHash(val) {
   return String(val || '').trim().toLowerCase();
 }
 
-function formatRecord(doc) {
-  if (!doc) return null;
-  const raw = typeof doc.toObject === 'function' ? doc.toObject() : doc;
+function formatRecord(row) {
+  if (!row) return null;
   return {
-    telegramUserId: String(raw.telegramUserId || ''),
-    deviceHash: String(raw.deviceHash || ''),
-    ipHash: String(raw.ipHash || ''),
-    userAgent: String(raw.userAgent || ''),
-    status: raw.status === 'verified' ? 'verified' : 'failed',
-    failReason: String(raw.failReason || ''),
-    verifiedAt: raw.verifiedAt ? new Date(raw.verifiedAt) : null,
+    telegramUserId: String(row.telegram_user_id ?? row.telegramUserId ?? ''),
+    deviceHash: String(row.device_hash ?? row.deviceHash ?? ''),
+    ipHash: String(row.ip_hash ?? row.ipHash ?? ''),
+    userAgent: String(row.user_agent ?? row.userAgent ?? ''),
+    status: row.status === 'verified' ? 'verified' : 'failed',
+    failReason: String(row.fail_reason ?? row.failReason ?? ''),
+    verifiedAt: row.verified_at || row.verifiedAt ? new Date(row.verified_at || row.verifiedAt) : null,
   };
+}
+
+function getClient() {
+  if (!isSupabaseConfigured()) return null;
+  return getSupabase();
 }
 
 const VerificationRepo = {
   async getByUser(tgUserId) {
     const uid = normalizeUserId(tgUserId);
     if (!uid) return null;
-    if (isDbConnected()) {
-      const doc = await VerificationModel.findOne({ telegramUserId: uid }).lean();
-      return formatRecord(doc);
+    const sb = getClient();
+    if (sb) {
+      const { data, error } = await sb
+        .from('verifications')
+        .select('*')
+        .eq('telegram_user_id', uid)
+        .maybeSingle();
+      if (!error) return formatRecord(data);
+      if (isTableMissingError(error)) warnMissingTableOnce(error);
+      else console.warn('[Supabase Verification.getByUser]:', error.message);
     }
     return formatRecord(memByUser.get(uid) || null);
   },
@@ -74,99 +66,143 @@ const VerificationRepo = {
       return { ok: false, reason: 'INVALID_INPUT' };
     }
 
-    if (isDbConnected()) {
-      const existingSelf = await VerificationModel.findOne({ telegramUserId: uid }).lean();
-      if (existingSelf && existingSelf.status === 'verified') {
-        return {
-          ok: true,
-          alreadyVerified: true,
-          newlyVerified: false,
-          record: formatRecord(existingSelf),
-        };
+    const sb = getClient();
+    if (sb) {
+      try {
+        const { data: existingSelf, error: selfErr } = await sb
+          .from('verifications')
+          .select('*')
+          .eq('telegram_user_id', uid)
+          .maybeSingle();
+
+        if (selfErr) {
+          if (isTableMissingError(selfErr)) {
+            warnMissingTableOnce(selfErr);
+          } else {
+            throw selfErr;
+          }
+        } else {
+          if (existingSelf && existingSelf.status === 'verified') {
+            return {
+              ok: true,
+              alreadyVerified: true,
+              newlyVerified: false,
+              record: formatRecord(existingSelf),
+            };
+          }
+
+          // Strict check: device already verified by another account
+          const { data: dupDevice } = await sb
+            .from('verifications')
+            .select('telegram_user_id')
+            .neq('telegram_user_id', uid)
+            .eq('status', 'verified')
+            .eq('device_hash', dHash)
+            .limit(1)
+            .maybeSingle();
+
+          if (dupDevice) {
+            await sb.from('verifications').upsert(
+              {
+                telegram_user_id: uid,
+                device_hash: dHash,
+                ip_hash: iHash,
+                user_agent: ua,
+                status: 'failed',
+                fail_reason: 'DUPLICATE_DEVICE',
+                verified_at: null,
+                updated_at: new Date().toISOString(),
+              },
+              { onConflict: 'telegram_user_id' }
+            );
+            return { ok: false, reason: 'DUPLICATE_DEVICE' };
+          }
+
+          // Strict check: IP already verified by another account
+          const { data: dupIp } = await sb
+            .from('verifications')
+            .select('telegram_user_id')
+            .neq('telegram_user_id', uid)
+            .eq('status', 'verified')
+            .eq('ip_hash', iHash)
+            .limit(1)
+            .maybeSingle();
+
+          if (dupIp) {
+            await sb.from('verifications').upsert(
+              {
+                telegram_user_id: uid,
+                device_hash: dHash,
+                ip_hash: iHash,
+                user_agent: ua,
+                status: 'failed',
+                fail_reason: 'DUPLICATE_IP',
+                verified_at: null,
+                updated_at: new Date().toISOString(),
+              },
+              { onConflict: 'telegram_user_id' }
+            );
+            return { ok: false, reason: 'DUPLICATE_IP' };
+          }
+
+          const nowIso = new Date().toISOString();
+          const { data: upserted, error: upErr } = await sb
+            .from('verifications')
+            .upsert(
+              {
+                telegram_user_id: uid,
+                device_hash: dHash,
+                ip_hash: iHash,
+                user_agent: ua,
+                status: 'verified',
+                fail_reason: '',
+                verified_at: nowIso,
+                updated_at: nowIso,
+              },
+              { onConflict: 'telegram_user_id' }
+            )
+            .select('*')
+            .single();
+
+          if (upErr) {
+            // Partial unique index caught concurrent duplicate device/IP
+            if (String(upErr.code) === '23505') {
+              const reason = /ip/i.test(String(upErr.message || ''))
+                ? 'DUPLICATE_IP'
+                : 'DUPLICATE_DEVICE';
+              await sb.from('verifications').upsert(
+                {
+                  telegram_user_id: uid,
+                  device_hash: dHash,
+                  ip_hash: iHash,
+                  user_agent: ua,
+                  status: 'failed',
+                  fail_reason: reason,
+                  verified_at: null,
+                  updated_at: new Date().toISOString(),
+                },
+                { onConflict: 'telegram_user_id' }
+              );
+              return { ok: false, reason };
+            }
+            if (isTableMissingError(upErr)) {
+              warnMissingTableOnce(upErr);
+            } else {
+              throw upErr;
+            }
+          } else {
+            return {
+              ok: true,
+              alreadyVerified: false,
+              newlyVerified: true,
+              record: formatRecord(upserted),
+            };
+          }
+        }
+      } catch (err) {
+        console.warn('[Supabase Verification.verifyAndBind]:', err?.message || err);
+        throw err;
       }
-
-      const dupDevice = await VerificationModel.findOne({
-        telegramUserId: { $ne: uid },
-        status: 'verified',
-        deviceHash: dHash,
-      }).lean();
-
-      if (dupDevice) {
-        await VerificationModel.findOneAndUpdate(
-          { telegramUserId: uid },
-          {
-            $set: {
-              deviceHash: dHash,
-              ipHash: iHash,
-              userAgent: ua,
-              status: 'failed',
-              failReason: 'DUPLICATE_DEVICE',
-            },
-          },
-          { upsert: true, new: true }
-        );
-        return { ok: false, reason: 'DUPLICATE_DEVICE' };
-      }
-
-      const dupIp = await VerificationModel.findOne({
-        telegramUserId: { $ne: uid },
-        status: 'verified',
-        ipHash: iHash,
-      }).lean();
-
-      if (dupIp) {
-        await VerificationModel.findOneAndUpdate(
-          { telegramUserId: uid },
-          {
-            $set: {
-              deviceHash: dHash,
-              ipHash: iHash,
-              userAgent: ua,
-              status: 'failed',
-              failReason: 'DUPLICATE_IP',
-            },
-          },
-          { upsert: true, new: true }
-        );
-        return { ok: false, reason: 'DUPLICATE_IP' };
-      }
-
-      const now = new Date();
-      const updated = await VerificationModel.findOneAndUpdate(
-        { telegramUserId: uid },
-        {
-          $set: {
-            deviceHash: dHash,
-            ipHash: iHash,
-            userAgent: ua,
-            status: 'verified',
-            failReason: '',
-            verifiedAt: now,
-          },
-        },
-        { upsert: true, new: true }
-      ).lean();
-
-      // Post-write race guard: ensure no concurrent duplicate slipped in
-      const raceDevice = await VerificationModel.findOne({
-        telegramUserId: { $ne: uid },
-        status: 'verified',
-        deviceHash: dHash,
-      }).lean();
-      if (raceDevice) {
-        await VerificationModel.findOneAndUpdate(
-          { telegramUserId: uid },
-          { $set: { status: 'failed', failReason: 'DUPLICATE_DEVICE', verifiedAt: null } }
-        );
-        return { ok: false, reason: 'DUPLICATE_DEVICE' };
-      }
-
-      return {
-        ok: true,
-        alreadyVerified: false,
-        newlyVerified: true,
-        record: formatRecord(updated),
-      };
     }
 
     // In-memory fallback
@@ -227,8 +263,14 @@ const VerificationRepo = {
   },
 
   async countVerified() {
-    if (isDbConnected()) {
-      return VerificationModel.countDocuments({ status: 'verified' });
+    const sb = getClient();
+    if (sb) {
+      const { count, error } = await sb
+        .from('verifications')
+        .select('telegram_user_id', { count: 'exact', head: true })
+        .eq('status', 'verified');
+      if (!error) return Number(count || 0);
+      if (isTableMissingError(error)) warnMissingTableOnce(error);
     }
     let count = 0;
     for (const rec of memByUser.values()) {
@@ -238,4 +280,4 @@ const VerificationRepo = {
   },
 };
 
-module.exports = { VerificationModel, VerificationRepo };
+module.exports = { VerificationRepo };
