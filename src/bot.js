@@ -13,6 +13,13 @@ const {
 	isAdminUser,
 	getAdminIds
 } = require('./models/Settings');
+const {
+	VerificationRepo
+} = require('./models/Verification');
+const {
+	StockRepo,
+	parseStockJsonItems
+} = require('./models/Stock');
 const BharatPeService = require('./services/bharatpeService');
 const SwiggyService = require('./services/swiggyService');
 let bot = null;
@@ -160,6 +167,159 @@ const initBot = (webAppUrl) => {
 			}]);
 			await sendOrEdit(chatId, messageId, text, rows);
 		};
+		const escapeHtml = (val) => String(val ?? '')
+			.replace(/&/g, '&amp;')
+			.replace(/</g, '&lt;')
+			.replace(/>/g, '&gt;')
+			.replace(/"/g, '&quot;');
+		const getVerifyMiniAppUrl = () => {
+			const base = String(getLiveWebAppUrl() || '').replace(/\/+$/, '');
+			return `${base}/verify.html`;
+		};
+		const sendVerifyPrompt = async (chatId, messageId = null) => {
+			const verifyUrl = getVerifyMiniAppUrl();
+			const text = `🔐 <b>IP &amp; Device Verification Required</b>\n\n` +
+				`Bot aur rewards access karne ke liye apna device aur IP verify karein.\n\n` +
+				`• <b>Rule:</b> 1 Device = 1 Bot Account\n` +
+				`• Referral credit sirf verified device refer par milta hai.`;
+			const rows = [];
+			if (verifyUrl.startsWith('https://')) {
+				rows.push([{
+					text: '🔐 Verify Device & IP',
+					web_app: { url: verifyUrl },
+					style: 'success'
+				}]);
+			} else {
+				rows.push([{
+					text: '🔐 Verify Device & IP',
+					url: verifyUrl,
+					style: 'success'
+				}]);
+			}
+			rows.push([{
+				text: '🔄 Check Verification Status',
+				callback_data: 'dev_verify_check',
+				style: 'primary'
+			}]);
+			await sendOrEdit(chatId, messageId, text, rows, 'HTML');
+		};
+		const isUserDeviceVerified = async (uid) => {
+			if (isAdminUser(uid)) return true;
+			return VerificationRepo.isVerified(uid);
+		};
+		const renderRewardsHome = async (chatId, uid, messageId = null) => {
+			const [stats, categories] = await Promise.all([
+				BulkAccessRepo.getReferStats(uid),
+				StockRepo.listCategories({ activeOnly: true }),
+			]);
+			const lines = [
+				`🎁 <b>CLAIM REWARDS</b>`,
+				``,
+				`• <b>Verified Refers:</b> ${stats.referCount}`,
+				`• <b>Available Points:</b> ${stats.availablePoints}`,
+				`• <b>Bulk Login Bonus:</b> +${stats.bonusJson} JSON`,
+				``,
+			];
+			const keyboard = [];
+			if (categories.length === 0) {
+				lines.push(`Abhi koi reward stock available nahi hai. Baad me check karein!`);
+			} else {
+				lines.push(`<b>Available Rewards:</b>`);
+				for (const cat of categories) {
+					lines.push(`• <b>${escapeHtml(cat.name)}</b> — Stock: <b>${cat.availableCount}</b> | Cost: <b>${cat.referCost}</b> refer`);
+					const stockLabel = cat.availableCount > 0 ? `(${cat.availableCount} left • ${cat.referCost} ref)` : `(Out of stock)`;
+					keyboard.push([{
+						text: `🎁 ${cat.name} ${stockLabel}`,
+						callback_data: `rew_claim_${cat.id}`,
+						style: cat.availableCount > 0 && stats.availablePoints >= cat.referCost ? 'success' : 'primary'
+					}]);
+				}
+			}
+			keyboard.push([{
+				text: '🔄 Refresh',
+				callback_data: 'rewards_home',
+				style: 'primary'
+			}, {
+				text: '🔙 Refer & Earn',
+				callback_data: 'bulk_refer_home',
+				style: 'danger'
+			}]);
+			await sendOrEdit(chatId, messageId, lines.join('\n'), keyboard, 'HTML');
+		};
+		const renderStockHome = async (chatId, messageId = null) => {
+			adminPending.delete(String(chatId));
+			const categories = await StockRepo.listCategories({ activeOnly: false });
+			const lines = [
+				`📦 <b>STOCK MANAGEMENT</b>`,
+				``,
+				`Yahan se aap <b>Stock Name</b> create karke uske andar Toing JSON add kar sakte hain.`,
+				``,
+			];
+			const keyboard = [];
+			if (categories.length === 0) {
+				lines.push(`Abhi koi stock category nahi bani hai.`);
+			} else {
+				lines.push(`<b>Categories (${categories.length}):</b>`);
+				for (const cat of categories) {
+					lines.push(`• <b>${escapeHtml(cat.name)}</b> — Avail: <b>${cat.availableCount}</b> | Claimed: <b>${cat.claimedCount}</b> | Cost: <b>${cat.referCost}</b> ref`);
+					keyboard.push([{
+						text: `📦 ${cat.name} (${cat.availableCount} avail • ${cat.referCost} ref)`,
+						callback_data: `adm_stk_cat_${cat.id}`,
+						style: 'primary'
+					}]);
+				}
+			}
+			keyboard.push([{
+				text: '➕ Create Stock Name',
+				callback_data: 'adm_stk_new',
+				style: 'success'
+			}]);
+			keyboard.push([{
+				text: '🔙 Back to Admin',
+				callback_data: 'adm_home',
+				style: 'danger'
+			}]);
+			await sendOrEdit(chatId, messageId, lines.join('\n'), keyboard, 'HTML');
+		};
+		const renderStockCategory = async (chatId, messageId, catId) => {
+			adminPending.delete(String(chatId));
+			const cat = await StockRepo.getCategory(catId);
+			if (!cat) {
+				await renderStockHome(chatId, messageId);
+				return;
+			}
+			const text = `📦 <b>${escapeHtml(cat.name)}</b>\n\n` +
+				`• <b>Available Stock:</b> ${cat.availableCount} JSON\n` +
+				`• <b>Claimed:</b> ${cat.claimedCount} JSON\n` +
+				`• <b>Claim Cost:</b> ${cat.referCost} verified refer(s)\n\n` +
+				`Neeche se stock add ya manage karein:`;
+			const keyboard = [
+				[{
+					text: '➕ Add Stock (Toing JSON)',
+					callback_data: `adm_stk_add_${cat.id}`,
+					style: 'success'
+				}],
+				[{
+					text: `🎯 Set Refer Cost (${cat.referCost})`,
+					callback_data: `adm_stk_cost_${cat.id}`,
+					style: 'primary'
+				}, {
+					text: '🗑 Delete Stock',
+					callback_data: `adm_stk_del_${cat.id}`,
+					style: 'danger'
+				}],
+				[{
+					text: '🔄 Refresh',
+					callback_data: `adm_stk_cat_${cat.id}`,
+					style: 'primary'
+				}, {
+					text: '🔙 All Stocks',
+					callback_data: 'adm_stock_home',
+					style: 'danger'
+				}],
+			];
+			await sendOrEdit(chatId, messageId, text, keyboard, 'HTML');
+		};
 		const sendStartMenu = async (chatId, tgUid, messageId = null) => {
 			const [accounts, wallet, cfg] = await Promise.all([
 				AccountRepo.getAll(tgUid),
@@ -200,10 +360,6 @@ const initBot = (webAppUrl) => {
 					text: '🎁 Refer & Earn',
 					callback_data: 'bulk_refer_home',
 					style: 'success'
-				}, {
-					text: '💬 Support',
-					url: 'https://t.me/Sheinsupport2_bot',
-					style: 'primary'
 				}],
 			];
 			if (isAdminUser(tgUid)) {
@@ -348,6 +504,11 @@ const initBot = (webAppUrl) => {
 					callback_data: 'adm_bulk_home',
 					style: 'primary'
 				}, ],
+				[{
+					text: '📦 Stock',
+					callback_data: 'adm_stock_home',
+					style: 'success'
+				}],
 				[{
 					text: '🔄 Refresh',
 					callback_data: 'adm_home',
@@ -1019,13 +1180,23 @@ const initBot = (webAppUrl) => {
 		bot.command('start', async (ctx) => {
 			const tgUid = String(ctx.from?.id || 'default');
 			adminPending.delete(tgUid);
+			const rawText = String(ctx.message?.text || '');
+			const startParam = String(ctx.match || rawText.split(/\s+/)[1] || '').trim();
+			// Always record pending referral FIRST so Force Join never drops ref_ params.
+			// Credit is only granted after IP & Device verification succeeds.
+			if (startParam.startsWith('ref_')) {
+				const refId = startParam.slice('ref_'.length).trim();
+				if (refId && refId !== tgUid) {
+					try {
+						await BulkAccessRepo.recordPendingReferral(tgUid, refId);
+					} catch (e) {}
+				}
+			}
 			const fc = await checkForceJoin(tgUid);
 			if (!fc.joined) {
 				await sendForceJoinPrompt(tgUid, null, fc.cfg, fc.channelUrl);
 				return;
 			}
-			const rawText = String(ctx.message?.text || '');
-			const startParam = String(ctx.match || rawText.split(/\s+/)[1] || '').trim();
 			if (startParam.startsWith('track_')) {
 				const trackOrderId = startParam.slice('track_'.length).trim();
 				if (trackOrderId) {
@@ -1033,20 +1204,9 @@ const initBot = (webAppUrl) => {
 					return;
 				}
 			}
-			if (startParam.startsWith('ref_')) {
-				const refId = startParam.slice('ref_'.length).trim();
-				if (refId && refId !== tgUid) {
-					try {
-						const refRes = await BulkAccessRepo.recordReferral(tgUid, refId, 10);
-						if (refRes?.credited) {
-							tgApi('sendMessage', {
-								chat_id: refId,
-								text: `🎉 *NEW REFERRAL!*\n\nAapke link se naye user ne join kiya!\n• *Bonus Added:* +${refRes.bonusAdded} JSON Bulk Login\n• *Total Refers:* ${refRes.referCount}\n• *Available Bonus:* +${refRes.totalBonus} JSON`,
-								parse_mode: 'Markdown',
-							}).catch(() => {});
-						}
-					} catch (e) {}
-				}
+			if (!(await isUserDeviceVerified(tgUid))) {
+				await sendVerifyPrompt(tgUid, null);
+				return;
 			}
 			await sendStartMenu(tgUid, tgUid);
 		});
@@ -1064,6 +1224,21 @@ const initBot = (webAppUrl) => {
 						if (ctx.answerCallbackQuery) {
 							await ctx.answerCallbackQuery({
 								text: '❌ Pehle channel join karein!',
+								show_alert: true
+							}).catch(() => {});
+						}
+						return;
+					}
+					if (!(await isUserDeviceVerified(uid))) {
+						await sendVerifyPrompt(chatId, messageId);
+						return;
+					}
+					await sendStartMenu(chatId, uid, messageId);
+				} else if (data === 'dev_verify_check') {
+					if (!(await isUserDeviceVerified(uid))) {
+						if (ctx.answerCallbackQuery) {
+							await ctx.answerCallbackQuery({
+								text: '⏳ Abhi device verify nahi hua hai. Pehle Verify Device & IP button par tap karein.',
 								show_alert: true
 							}).catch(() => {});
 						}
@@ -1234,21 +1409,89 @@ const initBot = (webAppUrl) => {
 						[[{ text: '🔙 Back', callback_data: 'bulk_login_cancel', style: 'primary' }]]
 					);
 				} else if (data === 'bulk_refer_home') {
+					if (!(await isUserDeviceVerified(uid))) {
+						await sendVerifyPrompt(chatId, messageId);
+						return;
+					}
 					const botUsername = String(process.env.BOT_USERNAME || 'Toingpro_bot').replace(/^@/, '');
 					const refLink = `https://t.me/${botUsername}?start=ref_${uid}`;
-					const lim = await BulkAccessRepo.getEffectiveLimit(uid, isAdminUser(uid));
-					const shareUrl = `https://t.me/share/url?url=${encodeURIComponent(refLink)}&text=${encodeURIComponent('Dark Toing Bot join karo aur Bulk Login JSON check + instant orders karo!')}`;
-					const text = `🎁 *REFER & EARN (+10 JSON / REFER)*\n\n` +
-						`Apna link dosto ke saath share karein.\nHar new user join karne par aapko **+10 JSON** Bulk Login limit milegi!\n\n` +
-						`• *Total Refers:* ${lim.referCount}\n` +
+					const [lim, stats] = await Promise.all([
+						BulkAccessRepo.getEffectiveLimit(uid, isAdminUser(uid)),
+						BulkAccessRepo.getReferStats(uid),
+					]);
+					const shareUrl = `https://t.me/share/url?url=${encodeURIComponent(refLink)}&text=${encodeURIComponent('Dark Toing Bot join karo aur verified rewards + free orders pao!')}`;
+					const text = `🎁 *REFER & EARN (+10 JSON / VERIFIED REFER)*\n\n` +
+						`Apna link dosto ke saath share karein.\nHar *verified device refer* par aapko **+1 Reward Point** & **+10 JSON** Bulk Login bonus milega!\n_(Failed ya duplicate device refer par credit nahi milega)_\n\n` +
+						`• *Verified Refers:* ${stats.referCount}\n` +
+						`• *Available Reward Points:* ${stats.availablePoints}\n` +
 						`• *Available Bonus:* +${lim.bonusJson} JSON\n` +
 						`• *Current Limit:* ${lim.isUnlimited ? 'Unlimited' : `${lim.remaining} JSON`}\n\n` +
 						`🔗 *Your Link:*\n\`${refLink}\``;
 					await sendOrEdit(chatId, messageId, text, [
-						[{ text: '📲 Share Link', url: shareUrl, style: 'success' }],
+						[{ text: '🎁 Claim Rewards', callback_data: 'rewards_home', style: 'success' }],
+						[{ text: '📲 Share Link', url: shareUrl, style: 'primary' }],
 						[{ text: '📥 Bulk Login', callback_data: 'bulk_login_start', style: 'primary' }],
 						[{ text: '🔙 Main Menu', callback_data: 'bulk_login_cancel', style: 'danger' }],
 					]);
+				} else if (data === 'rewards_home') {
+					if (!(await isUserDeviceVerified(uid))) {
+						await sendVerifyPrompt(chatId, messageId);
+						return;
+					}
+					await renderRewardsHome(chatId, uid, messageId);
+				} else if (data.startsWith('rew_claim_')) {
+					if (!(await isUserDeviceVerified(uid))) {
+						await sendVerifyPrompt(chatId, messageId);
+						return;
+					}
+					const catId = data.slice('rew_claim_'.length).trim();
+					const cat = await StockRepo.getCategory(catId);
+					if (!cat || !cat.active) {
+						if (ctx.answerCallbackQuery) {
+							await ctx.answerCallbackQuery({ text: '❌ Ye reward ab available nahi hai.', show_alert: true }).catch(() => {});
+						}
+						await renderRewardsHome(chatId, uid, messageId);
+						return;
+					}
+					if (cat.availableCount <= 0) {
+						if (ctx.answerCallbackQuery) {
+							await ctx.answerCallbackQuery({ text: '❌ Out of stock! Abhi stock khatam hai.', show_alert: true }).catch(() => {});
+						}
+						await renderRewardsHome(chatId, uid, messageId);
+						return;
+					}
+					const spend = await BulkAccessRepo.spendReferPoints(uid, cat.referCost);
+					if (!spend.ok) {
+						if (ctx.answerCallbackQuery) {
+							await ctx.answerCallbackQuery({
+								text: `❌ Kam se kam ${cat.referCost} verified refer points chahiye (Aapke paas: ${spend.availablePoints}).`,
+								show_alert: true
+							}).catch(() => {});
+						}
+						return;
+					}
+					const item = await StockRepo.claimOneItem(cat.id, uid);
+					if (!item) {
+						await BulkAccessRepo.refundReferPoints(uid, cat.referCost);
+						if (ctx.answerCallbackQuery) {
+							await ctx.answerCallbackQuery({ text: '❌ Stock just khatam ho gaya! Points refund kar diye gaye.', show_alert: true }).catch(() => {});
+						}
+						await renderRewardsHome(chatId, uid, messageId);
+						return;
+					}
+					const safeSlug = cat.name.replace(/[^a-zA-Z0-9_-]/g, '_').slice(0, 30) || 'reward';
+					const filename = `${safeSlug}_${Date.now()}.json`;
+					await tgSendDocument(
+						chatId,
+						filename,
+						item.payload,
+						`🎉 REWARD CLAIMED: ${cat.name}\n• Cost: ${cat.referCost} verified refer(s)\n• Remaining Points: ${spend.availablePoints}`,
+						'application/json'
+					);
+					if (ctx.answerCallbackQuery) {
+						await ctx.answerCallbackQuery({ text: '✅ Reward claimed! JSON file bhej di gayi hai.', show_alert: true }).catch(() => {});
+					}
+					await renderRewardsHome(chatId, uid, messageId);
 				} else if (data === 'bulk_login_start') {
 					const lim = await BulkAccessRepo.getEffectiveLimit(uid, isAdminUser(uid));
 					bulkLoginPending.set(uid, {
@@ -1457,6 +1700,63 @@ const initBot = (webAppUrl) => {
 						const m = rest.match(/^(.+)_(\d+)_(\d+)$/);
 						if (m) {
 							await executeBulkGrant(chatId, messageId, m[1], Number(m[2]), Number(m[3]));
+						}
+					} else if (data === 'adm_stock_home') {
+						await renderStockHome(chatId, messageId);
+					} else if (data === 'adm_stk_new') {
+						adminPending.set(uid, { action: 'await_stk_name' });
+						await sendOrEdit(chatId, messageId,
+							`➕ <b>CREATE STOCK NAME</b>\n\nNaya stock name chat me bhejein.\nOptional cost dene ke liye <code>Name | Cost</code> bhejein:\n• Example: <code>Toing ₹50 FC</code>\n• Example: <code>Toing Fresh JSON | 2</code>`,
+							[[{ text: '🔙 Cancel', callback_data: 'adm_stock_home', style: 'danger' }]],
+							'HTML'
+						);
+					} else if (data.startsWith('adm_stk_cat_')) {
+						const catId = data.slice('adm_stk_cat_'.length).trim();
+						await renderStockCategory(chatId, messageId, catId);
+					} else if (data.startsWith('adm_stk_add_')) {
+						const catId = data.slice('adm_stk_add_'.length).trim();
+						const cat = await StockRepo.getCategory(catId);
+						if (!cat) {
+							await renderStockHome(chatId, messageId);
+						} else {
+							adminPending.set(uid, { action: 'await_stk_json', catId: cat.id });
+							await sendOrEdit(chatId, messageId,
+								`➕ <b>ADD STOCK: ${escapeHtml(cat.name)}</b>\n\nAb apna <b>Toing JSON</b> paste karein YA <code>.json</code> / <code>.txt</code> file upload karein.\n\n• Single JSON object <code>{...}</code>\n• JSON array <code>[{...},{...}]</code>\n• Multiple JSONs (newline ya concatenated)`,
+								[[{ text: '🔙 Cancel', callback_data: `adm_stk_cat_${cat.id}`, style: 'danger' }]],
+								'HTML'
+							);
+						}
+					} else if (data.startsWith('adm_stk_cost_')) {
+						const catId = data.slice('adm_stk_cost_'.length).trim();
+						const cat = await StockRepo.getCategory(catId);
+						if (!cat) {
+							await renderStockHome(chatId, messageId);
+						} else {
+							adminPending.set(uid, { action: 'await_stk_cost', catId: cat.id });
+							await sendOrEdit(chatId, messageId,
+								`🎯 <b>SET REFER COST: ${escapeHtml(cat.name)}</b>\n\nCurrent Cost: <b>${cat.referCost}</b> verified refer(s)\n\nNaya number bhejein (e.g. <code>1</code>, <code>2</code>, <code>3</code>):`,
+								[[{ text: '🔙 Cancel', callback_data: `adm_stk_cat_${cat.id}`, style: 'danger' }]],
+								'HTML'
+							);
+						}
+					} else if (data.startsWith('adm_stk_del_yes_')) {
+						const catId = data.slice('adm_stk_del_yes_'.length).trim();
+						await StockRepo.deleteCategory(catId);
+						await renderStockHome(chatId, messageId);
+					} else if (data.startsWith('adm_stk_del_')) {
+						const catId = data.slice('adm_stk_del_'.length).trim();
+						const cat = await StockRepo.getCategory(catId);
+						if (!cat) {
+							await renderStockHome(chatId, messageId);
+						} else {
+							await sendOrEdit(chatId, messageId,
+								`⚠️ <b>DELETE STOCK: ${escapeHtml(cat.name)}?</b>\n\nIsse category aur uske <b>${cat.availableCount}</b> unclaimed JSON items delete ho jayenge.`,
+								[
+									[{ text: '✅ Yes, Delete', callback_data: `adm_stk_del_yes_${cat.id}`, style: 'danger' }],
+									[{ text: '🔙 Cancel', callback_data: `adm_stk_cat_${cat.id}`, style: 'primary' }],
+								],
+								'HTML'
+							);
 						}
 					}
 				}
@@ -1870,6 +2170,62 @@ const initBot = (webAppUrl) => {
 				return;
 			}
 			const admPending = isAdminUser(uid) ? adminPending.get(uid) : null;
+			if (admPending && admPending.action === 'await_stk_json' && (msg.document || text)) {
+				const targetCatId = admPending.catId;
+				adminPending.delete(uid);
+				(async () => {
+					try {
+						let rawContent = '';
+						if (msg.document && msg.document.file_id) {
+							const gf = await tgApi('getFile', { file_id: msg.document.file_id });
+							const filePath = gf?.result?.file_path;
+							if (!filePath) {
+								await tgApi('sendMessage', { chat_id: chatId, text: '❌ Telegram se file download nahi ho saki.' });
+								return;
+							}
+							const dl = await axios.get(`https://api.telegram.org/file/bot${token}/${filePath}`, {
+								responseType: 'text',
+								timeout: 20000,
+								transformResponse: [(d) => d],
+							});
+							rawContent = String(dl.data || '');
+						} else {
+							rawContent = text;
+						}
+						const items = parseStockJsonItems(rawContent);
+						if (items.length === 0) {
+							await tgApi('sendMessage', {
+								chat_id: chatId,
+								text: '❌ Valid Toing JSON nahi mila. Kripya valid JSON object, array, ya .json/.txt file bhejein.',
+								reply_markup: {
+									inline_keyboard: [[{ text: '🔙 Back to Stock', callback_data: `adm_stk_cat_${targetCatId}`, style: 'primary' }]]
+								}
+							});
+							return;
+						}
+						const addRes = await StockRepo.addItems(targetCatId, items);
+						const cat = await StockRepo.getCategory(targetCatId);
+						await tgApi('sendMessage', {
+							chat_id: chatId,
+							text: `✅ <b>Stock Added!</b>\n\n• <b>Category:</b> ${escapeHtml(cat?.name || '')}\n• <b>Added:</b> ${addRes.added} JSON\n• <b>Total Available:</b> ${addRes.totalAvailable} JSON`,
+							parse_mode: 'HTML',
+							reply_markup: {
+								inline_keyboard: [
+									[{ text: '➕ Add More JSON', callback_data: `adm_stk_add_${targetCatId}`, style: 'success' }],
+									[{ text: '📦 Open Category', callback_data: `adm_stk_cat_${targetCatId}`, style: 'primary' }],
+								]
+							}
+						});
+					} catch (err) {
+						console.error('[Telegram Bot Add Stock Error]:', err.message);
+						await tgApi('sendMessage', {
+							chat_id: chatId,
+							text: '❌ Stock add karne me error aaya: ' + err.message
+						}).catch(() => {});
+					}
+				})();
+				return;
+			}
 			if (admPending && admPending.action === 'await_broadcast' && msg.message_id) {
 				adminPending.delete(uid);
 				const broadcastMsgId = msg.message_id;
@@ -2062,6 +2418,33 @@ const initBot = (webAppUrl) => {
 					});
 					adminPending.delete(uid);
 					await renderAdminHome(uid, null);
+				} else if (pending.action === 'await_stk_name') {
+					const parts = text.split('|').map((s) => s.trim());
+					const name = String(parts[0] || '').trim();
+					const cost = parts[1] !== undefined ? Math.max(1, Math.floor(Number(parts[1]) || 1)) : 1;
+					if (!name) {
+						await tgApi('sendMessage', {
+							chat_id: uid,
+							text: '❌ Valid stock name bhejein (e.g. `Toing ₹50 FC` ya `Toing JSON | 2`).',
+							parse_mode: 'Markdown'
+						});
+						return;
+					}
+					const created = await StockRepo.createCategory({ name, referCost: cost });
+					adminPending.delete(uid);
+					await renderStockCategory(uid, null, created.id);
+				} else if (pending.action === 'await_stk_cost') {
+					const cost = Math.floor(Number(text));
+					if (!cost || isNaN(cost) || cost < 1 || cost > 1000) {
+						await tgApi('sendMessage', {
+							chat_id: uid,
+							text: '❌ Valid positive number bhejein (1 se 1000 ke beech).'
+						});
+						return;
+					}
+					await StockRepo.updateCategoryCost(pending.catId, cost);
+					adminPending.delete(uid);
+					await renderStockCategory(uid, null, pending.catId);
 				}
 			} catch (err) {
 				console.error('[Telegram Bot Admin Input Error]:', err.message);

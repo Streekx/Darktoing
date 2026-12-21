@@ -69,7 +69,22 @@ const bulkAccessSchema = new mongoose.Schema(
       default: '',
       trim: true,
     },
+    pendingReferredBy: {
+      type: String,
+      default: '',
+      trim: true,
+    },
+    referStatus: {
+      type: String,
+      enum: ['', 'pending', 'verified', 'failed'],
+      default: '',
+    },
     referCount: {
+      type: Number,
+      default: 0,
+      min: 0,
+    },
+    spentReferPoints: {
       type: Number,
       default: 0,
       min: 0,
@@ -223,45 +238,276 @@ const BulkAccessRepo = {
     };
   },
 
-  async recordReferral(newUserId, referrerId, bonusPerRefer = 10) {
+  async recordPendingReferral(newUserId, referrerId) {
     const uid = String(newUserId || '').trim();
     const refId = String(referrerId || '').trim();
-    if (!uid || !refId || uid === refId) return { credited: false };
+    if (!uid || !refId || uid === refId) return { recorded: false, reason: 'invalid' };
+    if (!/^\d+$/.test(refId)) return { recorded: false, reason: 'invalid_ref' };
+
     const doc = await this.getCustom(uid);
-    if (doc && doc.referredBy) return { credited: false, reason: 'already_referred' };
+    if (doc && (doc.referredBy || doc.pendingReferredBy)) {
+      return { recorded: false, reason: 'already_tracked' };
+    }
+
     if (mongoose.connection.readyState === 1) {
-      await BulkAccessModel.findOneAndUpdate(
-        { telegramUserId: uid },
-        { $set: { referredBy: refId }, $setOnInsert: { maxJson: 0, usedCount: 0, referCount: 0, bonusJson: 0 } },
-        { upsert: true }
-      );
+      const updated = await BulkAccessModel.findOneAndUpdate(
+        {
+          telegramUserId: uid,
+          referredBy: { $in: ['', null] },
+          pendingReferredBy: { $in: ['', null] },
+        },
+        {
+          $set: { pendingReferredBy: refId, referStatus: 'pending' },
+          $setOnInsert: { maxJson: 0, usedCount: 0, referCount: 0, spentReferPoints: 0, bonusJson: 0 },
+        },
+        { upsert: true, returnDocument: 'after' }
+      ).lean().catch(() => null);
+      if (!updated || String(updated.pendingReferredBy || '') !== refId) {
+        return { recorded: false, reason: 'already_tracked' };
+      }
+      return { recorded: true, referrerId: refId };
+    }
+
+    const existing = memBulkAccess.get(uid) || {
+      telegramUserId: uid,
+      maxJson: 0,
+      usedCount: 0,
+      referCount: 0,
+      spentReferPoints: 0,
+      bonusJson: 0,
+      referredBy: '',
+      pendingReferredBy: '',
+      referStatus: '',
+      expiresAt: null,
+    };
+    if (existing.referredBy || existing.pendingReferredBy) {
+      return { recorded: false, reason: 'already_tracked' };
+    }
+    existing.pendingReferredBy = refId;
+    existing.referStatus = 'pending';
+    memBulkAccess.set(uid, existing);
+    return { recorded: true, referrerId: refId };
+  },
+
+  async finalizeReferralOnVerify(newUserId, bonusPerRefer = 10) {
+    const uid = String(newUserId || '').trim();
+    const bonus = Math.max(0, Math.round(Number(bonusPerRefer) || 0));
+    if (!uid) return { credited: false };
+
+    if (mongoose.connection.readyState === 1) {
+      const pendingDoc = await BulkAccessModel.findOne({
+        telegramUserId: uid,
+        referredBy: { $in: ['', null] },
+        pendingReferredBy: { $ne: '' },
+      }).lean();
+      if (!pendingDoc || !pendingDoc.pendingReferredBy) {
+        return { credited: false };
+      }
+      const refId = String(pendingDoc.pendingReferredBy).trim();
+      if (!refId || refId === uid) return { credited: false };
+
+      const claimed = await BulkAccessModel.findOneAndUpdate(
+        {
+          telegramUserId: uid,
+          referredBy: { $in: ['', null] },
+          pendingReferredBy: refId,
+        },
+        {
+          $set: { referredBy: refId, pendingReferredBy: '', referStatus: 'verified' },
+        },
+        { returnDocument: 'after' }
+      ).lean();
+
+      if (!claimed) return { credited: false };
+
       const updatedRef = await BulkAccessModel.findOneAndUpdate(
         { telegramUserId: refId },
-        { $inc: { referCount: 1, bonusJson: bonusPerRefer }, $setOnInsert: { maxJson: 0, usedCount: 0 } },
+        {
+          $inc: { referCount: 1, bonusJson: bonus },
+          $setOnInsert: { maxJson: 0, usedCount: 0, spentReferPoints: 0 },
+        },
         { returnDocument: 'after', upsert: true }
       ).lean();
+
+      const referCount = Number(updatedRef?.referCount || 1);
+      const spent = Number(updatedRef?.spentReferPoints || 0);
       return {
         credited: true,
         referrerId: refId,
-        bonusAdded: bonusPerRefer,
-        referCount: Number(updatedRef?.referCount || 1),
-        totalBonus: Number(updatedRef?.bonusJson || bonusPerRefer),
+        bonusAdded: bonus,
+        referCount,
+        totalBonus: Number(updatedRef?.bonusJson || bonus),
+        availablePoints: Math.max(0, referCount - spent),
       };
     }
-    const existingNew = memBulkAccess.get(uid) || { telegramUserId: uid, maxJson: 0, usedCount: 0, referCount: 0, bonusJson: 0, expiresAt: null };
+
+    const existingNew = memBulkAccess.get(uid);
+    if (!existingNew || existingNew.referredBy || !existingNew.pendingReferredBy) {
+      return { credited: false };
+    }
+    const refId = String(existingNew.pendingReferredBy).trim();
+    if (!refId || refId === uid) return { credited: false };
+
     existingNew.referredBy = refId;
+    existingNew.pendingReferredBy = '';
+    existingNew.referStatus = 'verified';
     memBulkAccess.set(uid, existingNew);
-    const existingRef = memBulkAccess.get(refId) || { telegramUserId: refId, maxJson: 0, usedCount: 0, referCount: 0, bonusJson: 0, expiresAt: null };
+
+    const existingRef = memBulkAccess.get(refId) || {
+      telegramUserId: refId,
+      maxJson: 0,
+      usedCount: 0,
+      referCount: 0,
+      spentReferPoints: 0,
+      bonusJson: 0,
+      referredBy: '',
+      pendingReferredBy: '',
+      referStatus: '',
+      expiresAt: null,
+    };
     existingRef.referCount = Number(existingRef.referCount || 0) + 1;
-    existingRef.bonusJson = Number(existingRef.bonusJson || 0) + bonusPerRefer;
+    existingRef.bonusJson = Number(existingRef.bonusJson || 0) + bonus;
     memBulkAccess.set(refId, existingRef);
+
+    const spent = Number(existingRef.spentReferPoints || 0);
     return {
       credited: true,
       referrerId: refId,
-      bonusAdded: bonusPerRefer,
+      bonusAdded: bonus,
       referCount: existingRef.referCount,
       totalBonus: existingRef.bonusJson,
+      availablePoints: Math.max(0, existingRef.referCount - spent),
     };
+  },
+
+  async markReferralFailed(newUserId) {
+    const uid = String(newUserId || '').trim();
+    if (!uid) return { failed: false };
+
+    if (mongoose.connection.readyState === 1) {
+      const updated = await BulkAccessModel.findOneAndUpdate(
+        {
+          telegramUserId: uid,
+          referredBy: { $in: ['', null] },
+          pendingReferredBy: { $ne: '' },
+          referStatus: { $ne: 'failed' },
+        },
+        { $set: { referStatus: 'failed' } },
+        { returnDocument: 'before' }
+      ).lean();
+      if (!updated || !updated.pendingReferredBy) return { failed: false };
+      return { failed: true, referrerId: String(updated.pendingReferredBy) };
+    }
+
+    const existing = memBulkAccess.get(uid);
+    if (!existing || existing.referredBy || !existing.pendingReferredBy) {
+      return { failed: false };
+    }
+    const alreadyFailed = existing.referStatus === 'failed';
+    existing.referStatus = 'failed';
+    memBulkAccess.set(uid, existing);
+    if (alreadyFailed) return { failed: false };
+    return { failed: true, referrerId: String(existing.pendingReferredBy) };
+  },
+
+  async getReferStats(tgUserId) {
+    const uid = String(tgUserId || '').trim();
+    const doc = await this.getCustom(uid);
+    const referCount = Math.max(0, Math.round(Number(doc?.referCount || 0)));
+    const spentReferPoints = Math.max(0, Math.round(Number(doc?.spentReferPoints || 0)));
+    const availablePoints = Math.max(0, referCount - spentReferPoints);
+    const bonusJson = Math.max(0, Math.round(Number(doc?.bonusJson || 0)));
+    return {
+      referCount,
+      spentReferPoints,
+      availablePoints,
+      bonusJson,
+      referStatus: String(doc?.referStatus || ''),
+    };
+  },
+
+  async spendReferPoints(tgUserId, cost) {
+    const uid = String(tgUserId || '').trim();
+    const n = Math.max(1, Math.round(Number(cost) || 0));
+    if (!uid) return { ok: false, reason: 'invalid_user' };
+
+    if (mongoose.connection.readyState === 1) {
+      const updated = await BulkAccessModel.findOneAndUpdate(
+        {
+          telegramUserId: uid,
+          $expr: {
+            $gte: [
+              { $subtract: [{ $ifNull: ['$referCount', 0] }, { $ifNull: ['$spentReferPoints', 0] }] },
+              n,
+            ],
+          },
+        },
+        { $inc: { spentReferPoints: n } },
+        { returnDocument: 'after' }
+      ).lean();
+      if (!updated) {
+        const stats = await this.getReferStats(uid);
+        return { ok: false, reason: 'insufficient_points', ...stats };
+      }
+      const referCount = Math.max(0, Math.round(Number(updated.referCount || 0)));
+      const spentReferPoints = Math.max(0, Math.round(Number(updated.spentReferPoints || 0)));
+      return {
+        ok: true,
+        referCount,
+        spentReferPoints,
+        availablePoints: Math.max(0, referCount - spentReferPoints),
+      };
+    }
+
+    const doc = memBulkAccess.get(uid);
+    const referCount = Math.max(0, Math.round(Number(doc?.referCount || 0)));
+    const spent = Math.max(0, Math.round(Number(doc?.spentReferPoints || 0)));
+    if (!doc || referCount - spent < n) {
+      return {
+        ok: false,
+        reason: 'insufficient_points',
+        referCount,
+        spentReferPoints: spent,
+        availablePoints: Math.max(0, referCount - spent),
+      };
+    }
+    doc.spentReferPoints = spent + n;
+    memBulkAccess.set(uid, doc);
+    return {
+      ok: true,
+      referCount,
+      spentReferPoints: doc.spentReferPoints,
+      availablePoints: Math.max(0, referCount - doc.spentReferPoints),
+    };
+  },
+
+  async refundReferPoints(tgUserId, cost) {
+    const uid = String(tgUserId || '').trim();
+    const n = Math.max(1, Math.round(Number(cost) || 0));
+    if (!uid) return;
+
+    if (mongoose.connection.readyState === 1) {
+      const doc = await BulkAccessModel.findOne({ telegramUserId: uid }).lean();
+      if (!doc) return;
+      const nextSpent = Math.max(0, Number(doc.spentReferPoints || 0) - n);
+      await BulkAccessModel.updateOne(
+        { telegramUserId: uid },
+        { $set: { spentReferPoints: nextSpent } }
+      );
+      return;
+    }
+
+    const doc = memBulkAccess.get(uid);
+    if (!doc) return;
+    doc.spentReferPoints = Math.max(0, Number(doc.spentReferPoints || 0) - n);
+    memBulkAccess.set(uid, doc);
+  },
+
+  async recordReferral(newUserId, referrerId, bonusPerRefer = 10) {
+    // Keep legacy callers safe: only finalize if called explicitly on verified flow
+    const pending = await this.recordPendingReferral(newUserId, referrerId);
+    if (!pending.recorded) return { credited: false, reason: pending.reason };
+    return this.finalizeReferralOnVerify(newUserId, bonusPerRefer);
   },
 
   async grant(tgUserId, days, maxJson) {

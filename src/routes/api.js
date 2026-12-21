@@ -1,5 +1,6 @@
 const express = require('express');
 const axios = require('axios');
+const crypto = require('crypto');
 const router = express.Router();
 const {
 	AccountRepo
@@ -9,8 +10,12 @@ const {
 } = require('../models/Wallet');
 const {
 	SettingsRepo,
+	BulkAccessRepo,
 	isAdminUser
 } = require('../models/Settings');
+const {
+	VerificationRepo
+} = require('../models/Verification');
 const SwiggyService = require('../services/swiggyService');
 router.use((req, res, next) => SwiggyService.runWithSession({}, next));
 const BharatPeService = require('../services/bharatpeService');
@@ -2700,4 +2705,214 @@ router.get('/upi-launch', (req, res) => {
 </body>
 </html>`);
 });
+// --- Device & IP Verification API (1 device & 1 IP per Telegram account) ---
+function getCleanBotToken() {
+	const raw = String(process.env.TELEGRAM_BOT_TOKEN || '').trim().replace(/^['"]|['"]$/g, '').trim();
+	return raw.replace(/^bot(?=\d+:)/i, '');
+}
+
+function verifyTelegramInitData(initData, botToken) {
+	const rawInit = String(initData || '').trim();
+	if (!rawInit || !botToken) return { ok: false, error: 'Missing verification credentials.' };
+
+	const params = new URLSearchParams(rawInit);
+	const receivedHash = String(params.get('hash') || '').trim().toLowerCase();
+	if (!/^[a-f0-9]{64}$/.test(receivedHash)) {
+		return { ok: false, error: 'Invalid Telegram signature format.' };
+	}
+
+	params.delete('hash');
+	const entries = Array.from(params.entries()).sort((a, b) => a[0].localeCompare(b[0]));
+	const dataCheckString = entries.map(([k, v]) => `${k}=${v}`).join('\n');
+
+	const secretKey = crypto.createHmac('sha256', 'WebAppData').update(botToken).digest();
+	const expectedHash = crypto.createHmac('sha256', secretKey).update(dataCheckString).digest('hex');
+
+	const a = Buffer.from(receivedHash, 'hex');
+	const b = Buffer.from(expectedHash, 'hex');
+	if (a.length !== b.length || !crypto.timingSafeEqual(a, b)) {
+		return { ok: false, error: 'Telegram signature verification failed.' };
+	}
+
+	const authDate = Number(params.get('auth_date') || 0);
+	const nowSec = Math.floor(Date.now() / 1000);
+	if (!authDate || Number.isNaN(authDate) || nowSec - authDate > 86400 || authDate - nowSec > 300) {
+		return { ok: false, error: 'Verification session expired. Please reopen from the bot.' };
+	}
+
+	let user = null;
+	try {
+		user = JSON.parse(params.get('user') || 'null');
+	} catch {
+		return { ok: false, error: 'Invalid Telegram user payload.' };
+	}
+	const tgUserId = String(user?.id || '').trim();
+	if (!/^\d+$/.test(tgUserId)) {
+		return { ok: false, error: 'Invalid Telegram user ID.' };
+	}
+
+	return { ok: true, tgUserId, user };
+}
+
+function hashIdentifier(value) {
+	const salt = String(process.env.VERIFY_HASH_SALT || process.env.FERNET_KEY || 'dark-toing-verify');
+	return crypto.createHash('sha256').update(`${salt}:${String(value || '').trim().toLowerCase()}`).digest('hex');
+}
+
+function extractClientIp(req) {
+	const xff = String(req.headers['x-forwarded-for'] || '').split(',')[0].trim();
+	const cfIp = String(req.headers['cf-connecting-ip'] || '').trim();
+	const raw = cfIp || xff || String(req.ip || req.socket?.remoteAddress || '').trim();
+	return raw.replace(/^::ffff:/i, '') || 'unknown';
+}
+
+async function sendVerifyBotMessage(chatId, text, replyMarkup = null) {
+	const botToken = getCleanBotToken();
+	const cid = String(chatId || '').trim();
+	if (!botToken || !/^\d+$/.test(cid)) return;
+	try {
+		const payload = {
+			chat_id: cid,
+			text,
+			parse_mode: 'HTML',
+			disable_web_page_preview: true,
+		};
+		if (replyMarkup) payload.reply_markup = replyMarkup;
+		await axios.post(`https://api.telegram.org/bot${botToken}/sendMessage`, payload, { timeout: 10000 });
+	} catch {
+		// Non-blocking notification failure
+	}
+}
+
+router.get('/verify/status', async (req, res) => {
+	try {
+		const initData = String(req.headers['x-tg-init-data'] || req.query.initData || '').trim();
+		const botToken = getCleanBotToken();
+		const auth = verifyTelegramInitData(initData, botToken);
+		if (!auth.ok) {
+			return res.status(401).json({ success: false, verified: false, error: auth.error });
+		}
+		if (isAdminUser(auth.tgUserId)) {
+			return res.json({ success: true, verified: true, isAdmin: true });
+		}
+		const rec = await VerificationRepo.getByUser(auth.tgUserId);
+		return res.json({
+			success: true,
+			verified: Boolean(rec && rec.status === 'verified'),
+			status: rec?.status || 'unverified',
+			failReason: rec?.failReason || '',
+		});
+	} catch {
+		return res.status(500).json({ success: false, error: 'Unable to check verification status.' });
+	}
+});
+
+router.post('/verify/device', async (req, res) => {
+	try {
+		const body = req.body && typeof req.body === 'object' ? req.body : {};
+		const initData = String(body.initData || req.headers['x-tg-init-data'] || '').trim();
+		const rawDeviceHash = String(body.deviceHash || '').trim().toLowerCase();
+
+		const botToken = getCleanBotToken();
+		if (!botToken) {
+			return res.status(503).json({
+				success: false,
+				verified: false,
+				error: 'Bot verification is not configured on the server.',
+			});
+		}
+
+		const auth = verifyTelegramInitData(initData, botToken);
+		if (!auth.ok) {
+			return res.status(401).json({
+				success: false,
+				verified: false,
+				error: auth.error,
+			});
+		}
+
+		if (!/^[a-z0-9_-]{16,128}$/.test(rawDeviceHash)) {
+			return res.status(400).json({
+				success: false,
+				verified: false,
+				error: 'Invalid device signature.',
+			});
+		}
+
+		const tgUserId = auth.tgUserId;
+		const clientIp = extractClientIp(req);
+		const deviceHash = hashIdentifier(`dev:${rawDeviceHash}`);
+		const ipHash = hashIdentifier(`ip:${clientIp}`);
+		const userAgent = String(req.headers['user-agent'] || '').slice(0, 300);
+
+		const result = await VerificationRepo.verifyAndBind({
+			tgUserId,
+			deviceHash,
+			ipHash,
+			userAgent,
+		});
+
+		if (!result.ok) {
+			const failInfo = await BulkAccessRepo.markReferralFailed(tgUserId);
+			if (failInfo?.failed && failInfo.referrerId) {
+				sendVerifyBotMessage(
+					failInfo.referrerId,
+					'⚠️ <b>Referral Verification Failed</b>\n\nAapke link se join kiye user ka IP/Device verification fail ho gaya (duplicate device ya IP).\nIs refer par koi credit add nahi kiya gaya.'
+				);
+			}
+			const errorMsg = result.reason === 'DUPLICATE_DEVICE'
+				? 'This device is already registered with another Dark Toing account. Only 1 account per device is allowed.'
+				: 'This IP address is already registered with another Dark Toing account. Please switch network and try again.';
+
+			return res.status(409).json({
+				success: false,
+				verified: false,
+				reason: result.reason,
+				error: errorMsg,
+			});
+		}
+
+		let referralCredited = false;
+		if (result.newlyVerified) {
+			const refRes = await BulkAccessRepo.finalizeReferralOnVerify(tgUserId, 10);
+			if (refRes?.credited && refRes.referrerId) {
+				referralCredited = true;
+				sendVerifyBotMessage(
+					refRes.referrerId,
+					`🎉 <b>VERIFIED REFERRAL!</b>\n\nAapke link se join kiye user ne IP &amp; Device verification complete kar liya!\n\n• <b>Reward Points:</b> +1 (Available: ${refRes.availablePoints})\n• <b>Bulk Login Bonus:</b> +${refRes.bonusAdded} JSON (Total: +${refRes.totalBonus})\n• <b>Total Verified Refers:</b> ${refRes.referCount}\n\nGift Claim karne ke liye <b>Refer &amp; Earn → Claim Rewards</b> open karein.`
+				);
+			}
+
+			const webAppUrl = String(process.env.WEBAPP_URL || '').trim();
+			const markup = {
+				inline_keyboard: [
+					...(webAppUrl.startsWith('https://')
+						? [[{ text: '🚀 Open Dark Toing', web_app: { url: webAppUrl } }]]
+						: []),
+					[{ text: '🏠 Main Menu', callback_data: 'wallet_back_start' }],
+				],
+			};
+			sendVerifyBotMessage(
+				tgUserId,
+				'✅ <b>Device &amp; IP Verified!</b>\n\nAapka verification complete ho gaya hai. Ab aap <b>Dark Toing</b> bot aur Mini App use kar sakte hain.',
+				markup
+			);
+		}
+
+		return res.json({
+			success: true,
+			verified: true,
+			alreadyVerified: Boolean(result.alreadyVerified),
+			referralCredited,
+		});
+	} catch (err) {
+		console.error('[Device Verify Error]:', err?.message || err);
+		return res.status(500).json({
+			success: false,
+			verified: false,
+			error: 'Verification failed due to a server error. Please try again.',
+		});
+	}
+});
+
 module.exports = router;

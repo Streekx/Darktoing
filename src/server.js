@@ -8,6 +8,7 @@ const apiRoutes = require('./routes/api');
 const { initBot } = require('./bot');
 
 const app = express();
+app.set('trust proxy', true);
 const PORT = process.env.PORT || 3000;
 const WEBAPP_URL = process.env.WEBAPP_URL || `http://localhost:${PORT}`;
 

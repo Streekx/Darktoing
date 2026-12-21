@@ -1,0 +1,505 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no" />
+  <title>Dark Toing — Device Verification</title>
+  <script src="https://telegram.org/js/telegram-web-app.js"></script>
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link href="https://fonts.googleapis.com/css2?family=Plus+Jakarta+Sans:wght@400;500;600;700;800&display=swap" rel="stylesheet" />
+  <style>
+    :root {
+      --bg-app: #f2f7f7;
+      --bg-card: #ffffff;
+      --text-main: #0f2424;
+      --text-muted: #527070;
+      --primary: #0f8f8c;
+      --primary-hover: #0d7573;
+      --primary-light: #e3f4f3;
+      --border-color: #d6e6e5;
+      --success-bg: #e6f8f1;
+      --success-text: #0c7a52;
+      --success-border: #a7e6ce;
+      --danger-bg: #fef2f2;
+      --danger-text: #b91c1c;
+      --danger-border: #fecaca;
+      --warn-bg: #fffbeb;
+      --warn-text: #b45309;
+      --warn-border: #fde68a;
+      --card-shadow: 0 12px 32px rgba(15, 143, 140, 0.08), 0 2px 6px rgba(15, 36, 36, 0.04);
+    }
+
+    body.dark-theme {
+      --bg-app: #081213;
+      --bg-card: #0f1f20;
+      --text-main: #e9f5f4;
+      --text-muted: #8eb0ae;
+      --border-color: #1c3536;
+      --primary-light: rgba(15, 143, 140, 0.18);
+      --success-bg: rgba(16, 185, 129, 0.14);
+      --success-text: #6ee7b7;
+      --success-border: rgba(16, 185, 129, 0.35);
+      --danger-bg: rgba(239, 68, 68, 0.14);
+      --danger-text: #fca5a5;
+      --danger-border: rgba(239, 68, 68, 0.35);
+      --warn-bg: rgba(245, 158, 11, 0.14);
+      --warn-text: #fcd34d;
+      --warn-border: rgba(245, 158, 11, 0.35);
+      --card-shadow: 0 12px 32px rgba(0, 0, 0, 0.45);
+    }
+
+    * {
+      margin: 0;
+      padding: 0;
+      box-sizing: border-box;
+      font-family: 'Plus Jakarta Sans', -apple-system, BlinkMacSystemFont, sans-serif;
+    }
+
+    body {
+      min-height: 100vh;
+      background: var(--bg-app);
+      color: var(--text-main);
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      padding: 20px;
+    }
+
+    .card {
+      width: 100%;
+      max-width: 400px;
+      background: var(--bg-card);
+      border: 1px solid var(--border-color);
+      border-radius: 22px;
+      padding: 28px 22px 24px;
+      box-shadow: var(--card-shadow);
+      text-align: center;
+    }
+
+    .brand {
+      display: inline-flex;
+      align-items: center;
+      gap: 10px;
+      margin-bottom: 18px;
+    }
+
+    .brand-logo {
+      width: 38px;
+      height: 38px;
+      border-radius: 12px;
+      background: linear-gradient(135deg, #0f8f8c, #14b8a6);
+      color: #fff;
+      font-weight: 800;
+      font-size: 20px;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      box-shadow: 0 6px 16px rgba(15, 143, 140, 0.25);
+    }
+
+    .brand-name {
+      font-size: 18px;
+      font-weight: 800;
+      letter-spacing: -0.02em;
+    }
+
+    .icon-ring {
+      width: 72px;
+      height: 72px;
+      border-radius: 50%;
+      margin: 4px auto 16px;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      font-size: 32px;
+      background: var(--primary-light);
+      color: var(--primary);
+      border: 1px solid var(--border-color);
+    }
+
+    .icon-ring.success {
+      background: var(--success-bg);
+      color: var(--success-text);
+      border-color: var(--success-border);
+    }
+
+    .icon-ring.danger {
+      background: var(--danger-bg);
+      color: var(--danger-text);
+      border-color: var(--danger-border);
+    }
+
+    .icon-ring.warn {
+      background: var(--warn-bg);
+      color: var(--warn-text);
+      border-color: var(--warn-border);
+    }
+
+    .spinner {
+      width: 30px;
+      height: 30px;
+      border: 3px solid var(--border-color);
+      border-top-color: var(--primary);
+      border-radius: 50%;
+      animation: spin 0.75s linear infinite;
+    }
+
+    @keyframes spin {
+      to { transform: rotate(360deg); }
+    }
+
+    h1 {
+      font-size: 20px;
+      font-weight: 800;
+      margin-bottom: 8px;
+      letter-spacing: -0.02em;
+    }
+
+    p.desc {
+      font-size: 13.5px;
+      line-height: 1.55;
+      color: var(--text-muted);
+      margin-bottom: 18px;
+    }
+
+    .checks {
+      background: var(--primary-light);
+      border: 1px solid var(--border-color);
+      border-radius: 14px;
+      padding: 12px 14px;
+      text-align: left;
+      margin-bottom: 18px;
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+    }
+
+    .check-row {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      font-size: 12.5px;
+      font-weight: 600;
+      color: var(--text-main);
+    }
+
+    .check-val {
+      color: var(--text-muted);
+      font-weight: 700;
+    }
+
+    .check-val.ok { color: var(--success-text); }
+    .check-val.fail { color: var(--danger-text); }
+
+    .btn {
+      width: 100%;
+      border: none;
+      border-radius: 13px;
+      padding: 13px 16px;
+      font-size: 14px;
+      font-weight: 700;
+      cursor: pointer;
+      transition: background 0.15s, transform 0.1s;
+    }
+
+    .btn:active {
+      transform: scale(0.98);
+    }
+
+    .btn-primary {
+      background: var(--primary);
+      color: #fff;
+    }
+
+    .btn-primary:hover {
+      background: var(--primary-hover);
+    }
+
+    .btn-primary:disabled {
+      opacity: 0.65;
+      cursor: not-allowed;
+    }
+
+    .btn-secondary {
+      background: var(--primary-light);
+      color: var(--text-main);
+      border: 1px solid var(--border-color);
+      margin-top: 10px;
+    }
+
+    .status-note {
+      margin-top: 14px;
+      font-size: 11.5px;
+      color: var(--text-muted);
+      line-height: 1.45;
+    }
+  </style>
+</head>
+<body>
+  <div class="card">
+    <div class="brand">
+      <div class="brand-logo">D</div>
+      <div class="brand-name">Dark Toing</div>
+    </div>
+
+    <div class="icon-ring" id="iconRing">
+      <div class="spinner" id="spinner"></div>
+    </div>
+
+    <h1 id="title">Security Check</h1>
+    <p class="desc" id="desc">Tap verify below to confirm your IP and device. One device and IP can only be linked to one Dark Toing account.</p>
+
+    <div class="checks">
+      <div class="check-row">
+        <span>Telegram Account</span>
+        <span class="check-val" id="chkTg">Checking...</span>
+      </div>
+      <div class="check-row">
+        <span>Device Fingerprint</span>
+        <span class="check-val" id="chkDevice">Pending</span>
+      </div>
+      <div class="check-row">
+        <span>IP Verification</span>
+        <span class="check-val" id="chkIp">Pending</span>
+      </div>
+    </div>
+
+    <button class="btn btn-primary" id="actionBtn" type="button">Verify My Device &amp; IP</button>
+    <button class="btn btn-secondary" id="closeBtn" type="button" hidden>Return to Bot</button>
+
+    <div class="status-note" id="note">Referral rewards are credited only after successful device &amp; IP verification.</div>
+  </div>
+
+  <script>
+    (function () {
+      const tg = window.Telegram && window.Telegram.WebApp ? window.Telegram.WebApp : null;
+      if (tg) {
+        tg.ready();
+        tg.expand();
+        if (tg.colorScheme === 'dark') {
+          document.body.classList.add('dark-theme');
+        }
+      }
+
+      const iconRing = document.getElementById('iconRing');
+      const titleEl = document.getElementById('title');
+      const descEl = document.getElementById('desc');
+      const chkTg = document.getElementById('chkTg');
+      const chkDevice = document.getElementById('chkDevice');
+      const chkIp = document.getElementById('chkIp');
+      const actionBtn = document.getElementById('actionBtn');
+      const closeBtn = document.getElementById('closeBtn');
+      const noteEl = document.getElementById('note');
+
+      function setIcon(kind, text) {
+        iconRing.className = 'icon-ring' + (kind ? ' ' + kind : '');
+        iconRing.textContent = '';
+        if (kind === 'loading') {
+          const sp = document.createElement('div');
+          sp.className = 'spinner';
+          iconRing.appendChild(sp);
+        } else {
+          iconRing.textContent = text;
+        }
+      }
+
+      function setCheck(el, text, cls) {
+        el.textContent = text;
+        el.className = 'check-val' + (cls ? ' ' + cls : '');
+      }
+
+      function getPersistentDeviceId() {
+        const key = 'dt_device_uid_v1';
+        try {
+          let existing = localStorage.getItem(key);
+          if (!existing || existing.length < 16) {
+            const bytes = new Uint8Array(16);
+            if (window.crypto && window.crypto.getRandomValues) {
+              window.crypto.getRandomValues(bytes);
+              existing = Array.from(bytes, function (b) { return b.toString(16).padStart(2, '0'); }).join('');
+            } else {
+              existing = String(Date.now()) + '-' + Math.random().toString(16).slice(2) + Math.random().toString(16).slice(2);
+            }
+            localStorage.setItem(key, existing);
+          }
+          return existing;
+        } catch (e) {
+          return 'no-ls';
+        }
+      }
+
+      function getCanvasSignature() {
+        try {
+          const canvas = document.createElement('canvas');
+          canvas.width = 220;
+          canvas.height = 40;
+          const ctx = canvas.getContext('2d');
+          if (!ctx) return 'no-ctx';
+          ctx.textBaseline = 'top';
+          ctx.font = '14px Arial';
+          ctx.fillStyle = '#0f8f8c';
+          ctx.fillRect(0, 0, 80, 20);
+          ctx.fillStyle = '#0f2424';
+          ctx.fillText('DarkToingVerify#1', 6, 8);
+          return canvas.toDataURL().slice(-120);
+        } catch (e) {
+          return 'no-canvas';
+        }
+      }
+
+      function getWebGLInfo() {
+        try {
+          const canvas = document.createElement('canvas');
+          const gl = canvas.getContext('webgl') || canvas.getContext('experimental-webgl');
+          if (!gl) return 'no-gl';
+          const dbg = gl.getExtension('WEBGL_debug_renderer_info');
+          if (!dbg) return String(gl.getParameter(gl.RENDERER) || '');
+          return String(gl.getParameter(dbg.UNMASKED_VENDOR_WEBGL) || '') + '|' + String(gl.getParameter(dbg.UNMASKED_RENDERER_WEBGL) || '');
+        } catch (e) {
+          return 'no-gl';
+        }
+      }
+
+      async function sha256Hex(str) {
+        if (window.crypto && window.crypto.subtle && window.TextEncoder) {
+          const buf = await window.crypto.subtle.digest('SHA-256', new TextEncoder().encode(str));
+          return Array.from(new Uint8Array(buf)).map(function (b) { return b.toString(16).padStart(2, '0'); }).join('');
+        }
+        // Simple deterministic fallback hash if subtle crypto is unavailable
+        let h1 = 0xdeadbeef ^ str.length;
+        let h2 = 0x41c6ce57 ^ str.length;
+        for (let i = 0; i < str.length; i++) {
+          const ch = str.charCodeAt(i);
+          h1 = Math.imul(h1 ^ ch, 2654435761);
+          h2 = Math.imul(h2 ^ ch, 1597334677);
+        }
+        h1 = Math.imul(h1 ^ (h1 >>> 16), 2246822507) ^ Math.imul(h2 ^ (h2 >>> 13), 3266489909);
+        h2 = Math.imul(h2 ^ (h2 >>> 16), 2246822507) ^ Math.imul(h1 ^ (h1 >>> 13), 3266489909);
+        return (h2 >>> 0).toString(16).padStart(8, '0') + (h1 >>> 0).toString(16).padStart(8, '0') + (str.length >>> 0).toString(16).padStart(8, '0') + 'dtfallback01';
+      }
+
+      async function computeDeviceHash() {
+        const parts = [
+          getPersistentDeviceId(),
+          String(screen.width || 0) + 'x' + String(screen.height || 0) + 'x' + String(screen.colorDepth || 0),
+          String(window.devicePixelRatio || 1),
+          String(Intl.DateTimeFormat().resolvedOptions().timeZone || ''),
+          String(navigator.platform || ''),
+          String(navigator.language || ''),
+          String(navigator.hardwareConcurrency || ''),
+          String(navigator.deviceMemory || ''),
+          String(navigator.maxTouchPoints || ''),
+          getCanvasSignature(),
+          getWebGLInfo()
+        ];
+        return sha256Hex(parts.join('||'));
+      }
+
+      function closeMiniApp() {
+        if (tg && typeof tg.close === 'function') {
+          tg.close();
+        } else {
+          window.close();
+        }
+      }
+
+      closeBtn.addEventListener('click', closeMiniApp);
+
+      const initData = tg && typeof tg.initData === 'string' ? tg.initData : '';
+      const tgUser = tg && tg.initDataUnsafe && tg.initDataUnsafe.user ? tg.initDataUnsafe.user : null;
+
+      if (!initData) {
+        setIcon('warn', '!');
+        titleEl.textContent = 'Open Inside Telegram';
+        descEl.textContent = 'Please launch this verification page from the Dark Toing Telegram bot button so your account can be verified securely.';
+        setCheck(chkTg, 'Missing', 'fail');
+        setCheck(chkDevice, 'Waiting', '');
+        setCheck(chkIp, 'Waiting', '');
+        actionBtn.hidden = true;
+        return;
+      }
+
+      setCheck(chkTg, tgUser && tgUser.id ? ('ID ' + String(tgUser.id)) : 'Ready', 'ok');
+      setIcon('', '🔐');
+
+      async function runVerification() {
+        actionBtn.disabled = true;
+        actionBtn.textContent = 'Verifying...';
+        setIcon('loading', '');
+        titleEl.textContent = 'Checking Device & IP';
+        descEl.textContent = 'Please wait a moment while we verify this device and network.';
+        setCheck(chkDevice, 'Scanning...', '');
+        setCheck(chkIp, 'Checking...', '');
+
+        try {
+          const deviceHash = await computeDeviceHash();
+          const res = await fetch('/api/verify/device', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              initData: initData,
+              deviceHash: deviceHash,
+              meta: {
+                tz: String(Intl.DateTimeFormat().resolvedOptions().timeZone || ''),
+                lang: String(navigator.language || '')
+              }
+            })
+          });
+
+          const data = await res.json().catch(function () { return {}; });
+
+          if (res.ok && data.verified) {
+            setIcon('success', '✓');
+            titleEl.textContent = data.alreadyVerified ? 'Already Verified' : 'Device Verified';
+            descEl.textContent = data.referralCredited
+              ? 'Your device and IP are verified, and your referrer has been credited. You can return to the bot now.'
+              : 'Your device and IP are verified! You can return to Dark Toing and start using the bot.';
+            setCheck(chkDevice, 'Verified', 'ok');
+            setCheck(chkIp, 'Verified', 'ok');
+            actionBtn.hidden = true;
+            closeBtn.hidden = false;
+            noteEl.textContent = 'One device and IP are now linked to your account.';
+            return;
+          }
+
+          setIcon('danger', '×');
+          const reason = String(data.reason || '');
+          if (reason === 'DUPLICATE_DEVICE') {
+            titleEl.textContent = 'Device Already Linked';
+            descEl.textContent = 'This device is already verified with another Dark Toing account. Only 1 account per device is allowed.';
+            setCheck(chkDevice, 'Duplicate', 'fail');
+            setCheck(chkIp, 'Blocked', 'fail');
+          } else if (reason === 'DUPLICATE_IP') {
+            titleEl.textContent = 'IP Already Linked';
+            descEl.textContent = 'This IP address is already verified with another Dark Toing account. Please switch to your own network (mobile data) and retry.';
+            setCheck(chkDevice, 'Checked', 'ok');
+            setCheck(chkIp, 'Duplicate', 'fail');
+          } else {
+            titleEl.textContent = 'Verification Failed';
+            descEl.textContent = data.error || 'Could not verify your device. Please reopen the link from the Telegram bot.';
+            setCheck(chkDevice, 'Failed', 'fail');
+            setCheck(chkIp, 'Failed', 'fail');
+          }
+          actionBtn.disabled = false;
+          actionBtn.textContent = 'Retry Verification';
+          closeBtn.hidden = false;
+          noteEl.textContent = 'Failed verification does not grant referral credit.';
+        } catch (err) {
+          setIcon('danger', '×');
+          titleEl.textContent = 'Connection Error';
+          descEl.textContent = 'Unable to reach the server. Please check your internet connection and try again.';
+          setCheck(chkDevice, 'Error', 'fail');
+          setCheck(chkIp, 'Error', 'fail');
+          actionBtn.disabled = false;
+          actionBtn.textContent = 'Retry Verification';
+        }
+      }
+
+      actionBtn.addEventListener('click', runVerification);
+      // Automatically run verification on open for smooth 1-tap UX
+      runVerification();
+    })();
+  </script>
+</body>
+</html>
