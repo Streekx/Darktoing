@@ -31,6 +31,12 @@ const formatSettings = (doc) => ({
   defaultBulkLimit: Math.max(1, Math.round(Number(doc?.default_bulk_limit ?? doc?.defaultBulkLimit ?? 20))),
 });
 
+function isMissingColErr(err) {
+  const code = String(err?.code || '');
+  const msg = String(err?.message || '');
+  return code === '42703' || code === 'PGRST204' || /column .* does not exist|could not find .* column/i.test(msg);
+}
+
 const formatBulkDoc = (row) => {
   if (!row) return null;
   return {
@@ -41,6 +47,8 @@ const formatBulkDoc = (row) => {
     referredBy: String(row.referred_by ?? row.referredBy ?? ''),
     pendingReferredBy: String(row.pending_referred_by ?? row.pendingReferredBy ?? ''),
     referStatus: String(row.refer_status ?? row.referStatus ?? ''),
+    refereeUsername: String(row.referee_username ?? row.refereeUsername ?? ''),
+    refereeName: String(row.referee_name ?? row.refereeName ?? ''),
     referCount: Number(row.refer_count ?? row.referCount ?? 0),
     spentReferPoints: Number(row.spent_refer_points ?? row.spentReferPoints ?? 0),
     bonusJson: Number(row.bonus_json ?? row.bonusJson ?? 0),
@@ -196,42 +204,134 @@ const BulkAccessRepo = {
     };
   },
 
-  async recordPendingReferral(newUserId, referrerId) {
+  async recomputeReferrerCount(referrerId) {
+    const refId = String(referrerId || '').trim();
+    if (!refId) return { referCount: 0, spentReferPoints: 0, availablePoints: 0 };
+
+    const sb = getClient();
+    if (sb) {
+      const { count, error: cntErr } = await sb
+        .from('bulk_access')
+        .select('telegram_user_id', { count: 'exact', head: true })
+        .eq('referred_by', refId)
+        .eq('refer_status', 'verified');
+
+      if (!cntErr) {
+        const activeCount = Math.max(0, Number(count || 0));
+        const { data: refRow } = await sb
+          .from('bulk_access')
+          .select('spent_refer_points')
+          .eq('telegram_user_id', refId)
+          .maybeSingle();
+        const spent = Math.max(0, Number(refRow?.spent_refer_points || 0));
+        await sb.from('bulk_access').upsert(
+          {
+            telegram_user_id: refId,
+            refer_count: activeCount,
+            spent_refer_points: spent,
+            updated_at: new Date().toISOString(),
+          },
+          { onConflict: 'telegram_user_id' }
+        );
+        return {
+          referCount: activeCount,
+          spentReferPoints: spent,
+          availablePoints: Math.max(0, activeCount - spent),
+        };
+      }
+      if (isTableMissingError(cntErr)) warnMissingTableOnce(cntErr);
+    }
+
+    let activeCount = 0;
+    for (const d of memBulkAccess.values()) {
+      if (String(d.referredBy) === refId && d.referStatus === 'verified') activeCount += 1;
+    }
+    const refDoc = memBulkAccess.get(refId) || {
+      telegramUserId: refId,
+      maxJson: 0,
+      usedCount: 0,
+      referCount: 0,
+      spentReferPoints: 0,
+      bonusJson: 0,
+      referredBy: '',
+      pendingReferredBy: '',
+      referStatus: '',
+      refereeUsername: '',
+      refereeName: '',
+      expiresAt: null,
+    };
+    refDoc.referCount = activeCount;
+    memBulkAccess.set(refId, refDoc);
+    const spent = Math.max(0, Number(refDoc.spentReferPoints || 0));
+    return {
+      referCount: activeCount,
+      spentReferPoints: spent,
+      availablePoints: Math.max(0, activeCount - spent),
+    };
+  },
+
+  async recordPendingReferral(newUserId, referrerId, meta = {}) {
     const uid = String(newUserId || '').trim();
     const refId = String(referrerId || '').trim();
+    const username = String(meta?.username || '').replace(/^@/, '').trim().slice(0, 64);
+    const firstName = String(meta?.firstName || '').trim().slice(0, 64);
     if (!uid || !refId || uid === refId) return { recorded: false, reason: 'invalid' };
     if (!/^\d+$/.test(refId)) return { recorded: false, reason: 'invalid_ref' };
 
     const doc = await this.getCustom(uid);
-    if (doc && (doc.referredBy || doc.pendingReferredBy || doc.referStatus === 'failed')) {
+    // Permanent lock: once linked, left_channel, pending, or failed, NEVER accept a new/repeat referrer!
+    if (doc && (doc.referredBy || doc.pendingReferredBy || doc.referStatus === 'failed' || doc.referStatus === 'left_channel' || doc.referStatus === 'verified')) {
       return { recorded: false, reason: 'already_tracked' };
     }
 
     const sb = getClient();
     if (sb) {
       if (!doc) {
-        const { error } = await sb.from('bulk_access').insert({
+        const payload = {
           telegram_user_id: uid,
           pending_referred_by: refId,
           refer_status: 'pending',
-        });
+          referee_username: username,
+          referee_name: firstName,
+        };
+        let { error } = await sb.from('bulk_access').insert(payload);
+        if (error && isMissingColErr(error)) {
+          delete payload.referee_username;
+          delete payload.referee_name;
+          ({ error } = await sb.from('bulk_access').insert(payload));
+        }
         if (!error) return { recorded: true, referrerId: refId };
         if (String(error.code) === '23505') return { recorded: false, reason: 'already_tracked' };
         if (isTableMissingError(error)) warnMissingTableOnce(error);
       } else {
-        const { data, error } = await sb
+        const patch = {
+          pending_referred_by: refId,
+          refer_status: 'pending',
+          referee_username: username,
+          referee_name: firstName,
+          updated_at: new Date().toISOString(),
+        };
+        let { data, error } = await sb
           .from('bulk_access')
-          .update({
-            pending_referred_by: refId,
-            refer_status: 'pending',
-            updated_at: new Date().toISOString(),
-          })
+          .update(patch)
           .eq('telegram_user_id', uid)
           .eq('referred_by', '')
           .eq('pending_referred_by', '')
-          .neq('refer_status', 'failed')
+          .not('refer_status', 'in', '(failed,verified,left_channel)')
           .select('telegram_user_id')
           .maybeSingle();
+        if (error && isMissingColErr(error)) {
+          delete patch.referee_username;
+          delete patch.referee_name;
+          ({ data, error } = await sb
+            .from('bulk_access')
+            .update(patch)
+            .eq('telegram_user_id', uid)
+            .eq('referred_by', '')
+            .eq('pending_referred_by', '')
+            .select('telegram_user_id')
+            .maybeSingle());
+        }
         if (!error) return data ? { recorded: true, referrerId: refId } : { recorded: false, reason: 'already_tracked' };
         if (isTableMissingError(error)) warnMissingTableOnce(error);
       }
@@ -247,25 +347,31 @@ const BulkAccessRepo = {
       referredBy: '',
       pendingReferredBy: '',
       referStatus: '',
+      refereeUsername: '',
+      refereeName: '',
       expiresAt: null,
     };
-    if (existing.referredBy || existing.pendingReferredBy || existing.referStatus === 'failed') {
+    if (existing.referredBy || existing.pendingReferredBy || existing.referStatus === 'failed' || existing.referStatus === 'left_channel' || existing.referStatus === 'verified') {
       return { recorded: false, reason: 'already_tracked' };
     }
     existing.pendingReferredBy = refId;
     existing.referStatus = 'pending';
+    existing.refereeUsername = username;
+    existing.refereeName = firstName;
     memBulkAccess.set(uid, existing);
     return { recorded: true, referrerId: refId };
   },
 
-  async finalizeReferralOnVerify(newUserId, bonusPerRefer = 10) {
+  async finalizeReferralOnVerify(newUserId, bonusPerRefer = 10, meta = {}) {
     const uid = String(newUserId || '').trim();
     const bonus = Math.max(0, Math.round(Number(bonusPerRefer) || 0));
+    const username = String(meta?.username || '').replace(/^@/, '').trim().slice(0, 64);
+    const firstName = String(meta?.firstName || '').trim().slice(0, 64);
     if (!uid) return { credited: false };
 
     const sb = getClient();
     if (sb) {
-      // STRICT: only credit if refer_status is 'pending' (never if already failed or verified!)
+      // STRICT: only credit if referred_by is EMPTY and refer_status is 'pending' (never re-credit!)
       const { data: pendingDoc, error } = await sb
         .from('bulk_access')
         .select('*')
@@ -280,14 +386,18 @@ const BulkAccessRepo = {
         const refId = String(pendingDoc.pending_referred_by).trim();
         if (!refId || refId === uid) return { credited: false };
 
-        const { data: claimed } = await sb
+        const claimPatch = {
+          referred_by: refId,
+          pending_referred_by: '',
+          refer_status: 'verified',
+          updated_at: new Date().toISOString(),
+        };
+        if (username) claimPatch.referee_username = username;
+        if (firstName) claimPatch.referee_name = firstName;
+
+        let { data: claimed, error: claimErr } = await sb
           .from('bulk_access')
-          .update({
-            referred_by: refId,
-            pending_referred_by: '',
-            refer_status: 'verified',
-            updated_at: new Date().toISOString(),
-          })
+          .update(claimPatch)
           .eq('telegram_user_id', uid)
           .eq('referred_by', '')
           .eq('pending_referred_by', refId)
@@ -295,37 +405,46 @@ const BulkAccessRepo = {
           .select('telegram_user_id')
           .maybeSingle();
 
+        if (claimErr && isMissingColErr(claimErr)) {
+          delete claimPatch.referee_username;
+          delete claimPatch.referee_name;
+          ({ data: claimed } = await sb
+            .from('bulk_access')
+            .update(claimPatch)
+            .eq('telegram_user_id', uid)
+            .eq('referred_by', '')
+            .eq('pending_referred_by', refId)
+            .eq('refer_status', 'pending')
+            .select('telegram_user_id')
+            .maybeSingle());
+        }
+
         if (!claimed) return { credited: false };
 
-        // Read/upsert referrer counts
         const { data: refRow } = await sb
           .from('bulk_access')
-          .select('*')
+          .select('bonus_json')
           .eq('telegram_user_id', refId)
           .maybeSingle();
-
-        const nextReferCount = Number(refRow?.refer_count || 0) + 1;
         const nextBonusJson = Number(refRow?.bonus_json || 0) + bonus;
-        const curSpent = Number(refRow?.spent_refer_points || 0);
-
         await sb.from('bulk_access').upsert(
           {
             telegram_user_id: refId,
-            refer_count: nextReferCount,
             bonus_json: nextBonusJson,
-            spent_refer_points: curSpent,
             updated_at: new Date().toISOString(),
           },
           { onConflict: 'telegram_user_id' }
         );
 
+        const counts = await this.recomputeReferrerCount(refId);
         return {
           credited: true,
           referrerId: refId,
           bonusAdded: bonus,
-          referCount: nextReferCount,
+          referCount: counts.referCount,
+          spentReferPoints: counts.spentReferPoints,
           totalBonus: nextBonusJson,
-          availablePoints: Math.max(0, nextReferCount - curSpent),
+          availablePoints: counts.availablePoints,
         };
       }
       if (isTableMissingError(error)) warnMissingTableOnce(error);
@@ -346,6 +465,8 @@ const BulkAccessRepo = {
     existingNew.referredBy = refId;
     existingNew.pendingReferredBy = '';
     existingNew.referStatus = 'verified';
+    if (username) existingNew.refereeUsername = username;
+    if (firstName) existingNew.refereeName = firstName;
     memBulkAccess.set(uid, existingNew);
 
     const existingRef = memBulkAccess.get(refId) || {
@@ -358,21 +479,194 @@ const BulkAccessRepo = {
       referredBy: '',
       pendingReferredBy: '',
       referStatus: '',
+      refereeUsername: '',
+      refereeName: '',
       expiresAt: null,
     };
-    existingRef.referCount = Number(existingRef.referCount || 0) + 1;
     existingRef.bonusJson = Number(existingRef.bonusJson || 0) + bonus;
     memBulkAccess.set(refId, existingRef);
 
-    const spent = Number(existingRef.spentReferPoints || 0);
+    const counts = await this.recomputeReferrerCount(refId);
     return {
       credited: true,
       referrerId: refId,
       bonusAdded: bonus,
-      referCount: existingRef.referCount,
+      referCount: counts.referCount,
+      spentReferPoints: counts.spentReferPoints,
       totalBonus: existingRef.bonusJson,
-      availablePoints: Math.max(0, existingRef.referCount - spent),
+      availablePoints: counts.availablePoints,
     };
+  },
+
+  async markRefereeLeftChannel(refereeUserId, meta = {}) {
+    const uid = String(refereeUserId || '').trim();
+    if (!uid) return { changed: false };
+    const username = String(meta?.username || '').replace(/^@/, '').trim().slice(0, 64);
+    const firstName = String(meta?.firstName || '').trim().slice(0, 64);
+
+    const sb = getClient();
+    if (sb) {
+      const patch = {
+        refer_status: 'left_channel',
+        updated_at: new Date().toISOString(),
+      };
+      if (username) patch.referee_username = username;
+      if (firstName) patch.referee_name = firstName;
+
+      let { data: updated, error } = await sb
+        .from('bulk_access')
+        .update(patch)
+        .eq('telegram_user_id', uid)
+        .eq('refer_status', 'verified')
+        .neq('referred_by', '')
+        .select('*')
+        .maybeSingle();
+
+      if (error && isMissingColErr(error)) {
+        delete patch.referee_username;
+        delete patch.referee_name;
+        ({ data: updated, error } = await sb
+          .from('bulk_access')
+          .update(patch)
+          .eq('telegram_user_id', uid)
+          .eq('refer_status', 'verified')
+          .neq('referred_by', '')
+          .select('*')
+          .maybeSingle());
+      }
+
+      if (!error) {
+        if (!updated || !updated.referred_by) return { changed: false };
+        const refId = String(updated.referred_by).trim();
+        const counts = await this.recomputeReferrerCount(refId);
+        return {
+          changed: true,
+          referrerId: refId,
+          refereeUserId: uid,
+          refereeUsername: String(updated.referee_username || username || ''),
+          refereeName: String(updated.referee_name || firstName || ''),
+          referCount: counts.referCount,
+          spentReferPoints: counts.spentReferPoints,
+          availablePoints: counts.availablePoints,
+        };
+      }
+      if (isTableMissingError(error)) warnMissingTableOnce(error);
+    }
+
+    const doc = memBulkAccess.get(uid);
+    if (!doc || !doc.referredBy || doc.referStatus !== 'verified') return { changed: false };
+    doc.referStatus = 'left_channel';
+    if (username) doc.refereeUsername = username;
+    if (firstName) doc.refereeName = firstName;
+    memBulkAccess.set(uid, doc);
+    const counts = await this.recomputeReferrerCount(doc.referredBy);
+    return {
+      changed: true,
+      referrerId: String(doc.referredBy),
+      refereeUserId: uid,
+      refereeUsername: String(doc.refereeUsername || username || ''),
+      refereeName: String(doc.refereeName || firstName || ''),
+      referCount: counts.referCount,
+      spentReferPoints: counts.spentReferPoints,
+      availablePoints: counts.availablePoints,
+    };
+  },
+
+  async markRefereeRejoinedChannel(refereeUserId, meta = {}) {
+    const uid = String(refereeUserId || '').trim();
+    if (!uid) return { changed: false };
+    const username = String(meta?.username || '').replace(/^@/, '').trim().slice(0, 64);
+    const firstName = String(meta?.firstName || '').trim().slice(0, 64);
+
+    const sb = getClient();
+    if (sb) {
+      const patch = {
+        refer_status: 'verified',
+        updated_at: new Date().toISOString(),
+      };
+      if (username) patch.referee_username = username;
+      if (firstName) patch.referee_name = firstName;
+
+      let { data: updated, error } = await sb
+        .from('bulk_access')
+        .update(patch)
+        .eq('telegram_user_id', uid)
+        .eq('refer_status', 'left_channel')
+        .neq('referred_by', '')
+        .select('*')
+        .maybeSingle();
+
+      if (error && isMissingColErr(error)) {
+        delete patch.referee_username;
+        delete patch.referee_name;
+        ({ data: updated, error } = await sb
+          .from('bulk_access')
+          .update(patch)
+          .eq('telegram_user_id', uid)
+          .eq('refer_status', 'left_channel')
+          .neq('referred_by', '')
+          .select('*')
+          .maybeSingle());
+      }
+
+      if (!error) {
+        if (!updated || !updated.referred_by) return { changed: false };
+        const refId = String(updated.referred_by).trim();
+        const counts = await this.recomputeReferrerCount(refId);
+        return {
+          changed: true,
+          referrerId: refId,
+          refereeUserId: uid,
+          refereeUsername: String(updated.referee_username || username || ''),
+          refereeName: String(updated.referee_name || firstName || ''),
+          referCount: counts.referCount,
+          spentReferPoints: counts.spentReferPoints,
+          availablePoints: counts.availablePoints,
+        };
+      }
+      if (isTableMissingError(error)) warnMissingTableOnce(error);
+    }
+
+    const doc = memBulkAccess.get(uid);
+    if (!doc || !doc.referredBy || doc.referStatus !== 'left_channel') return { changed: false };
+    doc.referStatus = 'verified';
+    if (username) doc.refereeUsername = username;
+    if (firstName) doc.refereeName = firstName;
+    memBulkAccess.set(uid, doc);
+    const counts = await this.recomputeReferrerCount(doc.referredBy);
+    return {
+      changed: true,
+      referrerId: String(doc.referredBy),
+      refereeUserId: uid,
+      refereeUsername: String(doc.refereeUsername || username || ''),
+      refereeName: String(doc.refereeName || firstName || ''),
+      referCount: counts.referCount,
+      spentReferPoints: counts.spentReferPoints,
+      availablePoints: counts.availablePoints,
+    };
+  },
+
+  async listTrackedReferees() {
+    const sb = getClient();
+    if (sb) {
+      let { data, error } = await sb
+        .from('bulk_access')
+        .select('telegram_user_id, referred_by, refer_status, referee_username, referee_name')
+        .neq('referred_by', '')
+        .in('refer_status', ['verified', 'left_channel']);
+      if (error && isMissingColErr(error)) {
+        ({ data, error } = await sb
+          .from('bulk_access')
+          .select('telegram_user_id, referred_by, refer_status')
+          .neq('referred_by', '')
+          .in('refer_status', ['verified', 'left_channel']));
+      }
+      if (!error) return (data || []).map(formatBulkDoc);
+      if (isTableMissingError(error)) warnMissingTableOnce(error);
+    }
+    return Array.from(memBulkAccess.values())
+      .filter((d) => d.referredBy && (d.referStatus === 'verified' || d.referStatus === 'left_channel'))
+      .map(formatBulkDoc);
   },
 
   async markReferralFailed(newUserId) {

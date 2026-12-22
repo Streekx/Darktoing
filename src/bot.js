@@ -297,6 +297,53 @@ const initBot = (webAppUrl) => {
 			if (isAdminUser(uid)) return true;
 			return VerificationRepo.isVerified(uid);
 		};
+		const formatRefereeLabel = (username, name, uid) => {
+			const u = String(username || '').replace(/^@/, '').trim();
+			if (u) return `@${escapeHtml(u)}`;
+			const n = String(name || '').trim();
+			if (n) return escapeHtml(n);
+			return `User <code>${escapeHtml(uid)}</code>`;
+		};
+		const handleRefereeChannelStatus = async (refereeUid, joined, meta = {}) => {
+			try {
+				if (joined) {
+					const res = await BulkAccessRepo.markRefereeRejoinedChannel(refereeUid, meta);
+					if (res?.changed && res.referrerId) {
+						const label = formatRefereeLabel(res.refereeUsername, res.refereeName, refereeUid);
+						const text = `✅ <b>Referral Point Restored</b>\n\n` +
+							`${label} ne required channel dubara join kar liya hai!\n` +
+							`🆔 Telegram ID: <code>${escapeHtml(refereeUid)}</code>\n` +
+							`➕ Restored: <b>+1 point</b>\n` +
+							`🏆 Active Total: <b>${res.referCount}</b> | Unspent: <b>${res.availablePoints}</b>`;
+						await tgApi('sendMessage', {
+							chat_id: res.referrerId,
+							text,
+							parse_mode: 'HTML',
+							disable_web_page_preview: true,
+						}).catch(() => {});
+					}
+				} else {
+					const res = await BulkAccessRepo.markRefereeLeftChannel(refereeUid, meta);
+					if (res?.changed && res.referrerId) {
+						const label = formatRefereeLabel(res.refereeUsername, res.refereeName, refereeUid);
+						const text = `⚠️ <b>Referral Point Deducted</b>\n\n` +
+							`${label} ne required channel leave kar diya hai.\n` +
+							`🆔 Telegram ID: <code>${escapeHtml(refereeUid)}</code>\n` +
+							`➖ Removed: <b>1 point</b>\n` +
+							`🏆 Active Total: <b>${res.referCount}</b> | Unspent: <b>${res.availablePoints}</b>\n\n` +
+							`Agar wo channel dubara join karke verify kar lete hain, to aapka 1 point wapas add ho jayega.`;
+						await tgApi('sendMessage', {
+							chat_id: res.referrerId,
+							text,
+							parse_mode: 'HTML',
+							disable_web_page_preview: true,
+						}).catch(() => {});
+					}
+				}
+			} catch (e) {
+				console.warn('[Referral Audit] Failed to process channel status:', e?.message || e);
+			}
+		};
 		const renderRewardsHome = async (chatId, uid, messageId = null) => {
 			const [stats, categories] = await Promise.all([
 				BulkAccessRepo.getReferStats(uid),
@@ -305,8 +352,9 @@ const initBot = (webAppUrl) => {
 			const lines = [
 				`🎁 <b>CLAIM REWARDS</b>`,
 				``,
-				`• <b>Verified Refers:</b> ${stats.referCount}`,
-				`• <b>Available Points:</b> ${stats.availablePoints}`,
+				`• <b>Active Total Refers:</b> ${stats.referCount}`,
+				`• <b>Used for Rewards:</b> ${stats.spentReferPoints}`,
+				`• <b>Unspent Points:</b> ${stats.availablePoints}`,
 				`⚠️ <b>Note:</b> Instant use only — stock claim karne ke baad turant use karein.`,
 				``,
 			];
@@ -453,7 +501,7 @@ const initBot = (webAppUrl) => {
 					style: 'success'
 				}, {
 					text: '💬 Support',
-					url: 'https://t.me/Dark_toing_support_bot',
+					url: 'https://t.me/DarkToing_Support_Bot',
 					style: 'primary'
 				}],
 			];
@@ -1279,15 +1327,22 @@ const initBot = (webAppUrl) => {
 			const startParam = String(ctx.match || rawText.split(/\s+/)[1] || '').trim();
 			// Always record pending referral FIRST so Force Join never drops ref_ params.
 			// Credit is only granted after IP & Device verification succeeds.
+			const refMeta = {
+				username: String(ctx.from?.username || ''),
+				firstName: String(ctx.from?.first_name || ''),
+			};
 			if (startParam.startsWith('ref_')) {
 				const refId = startParam.slice('ref_'.length).trim();
 				if (refId && refId !== tgUid) {
 					try {
-						await BulkAccessRepo.recordPendingReferral(tgUid, refId);
+						await BulkAccessRepo.recordPendingReferral(tgUid, refId, refMeta);
 					} catch (e) {}
 				}
 			}
 			const fc = await checkForceJoin(tgUid);
+			if (!fc.configError && fc.channels && fc.channels.length > 0) {
+				await handleRefereeChannelStatus(tgUid, fc.joined, refMeta);
+			}
 			if (!fc.joined) {
 				await sendForceJoinPrompt(tgUid, null, fc.cfg, fc.channelUrl);
 				return;
@@ -1315,6 +1370,13 @@ const initBot = (webAppUrl) => {
 			try {
 				if (data === 'fc_verify') {
 					const fc = await checkForceJoin(uid);
+					const uMeta = {
+						username: String(cq.from?.username || ctx.from?.username || ''),
+						firstName: String(cq.from?.first_name || ctx.from?.first_name || ''),
+					};
+					if (!fc.configError && fc.channels && fc.channels.length > 0) {
+						await handleRefereeChannelStatus(uid, fc.joined, uMeta);
+					}
 					if (!fc.joined) {
 						const alertMsg = fc.configError
 							? '⚠️ Bot channel me Admin nahi hai ya channel ID galat hai. Please admin ko contact karein.'
@@ -1518,9 +1580,10 @@ const initBot = (webAppUrl) => {
 					const stats = await BulkAccessRepo.getReferStats(uid);
 					const shareUrl = `https://t.me/share/url?url=${encodeURIComponent(refLink)}&text=${encodeURIComponent('Dark Toing Bot join karo aur verified referral rewards claim karo!')}`;
 					const text = `🎁 *REFER & EARN*\n\n` +
-						`Apna link dosto ke saath share karein.\nHar *verified device refer* par aapko **+1 Reward Point** milega!\n_(No multi-refer: duplicate device ya IP par credit nahi milega)_\n\n` +
-						`• *Verified Refers:* ${stats.referCount}\n` +
-						`• *Available Reward Points:* ${stats.availablePoints}\n\n` +
+						`Apna link dosto ke saath share karein.\nHar *verified device refer* par aapko **+1 Reward Point** milega!\n_(No multi-refer: duplicate device ya IP par credit nahi milega. Channel leave karne par 1 point deduct hoga, rejoin par wapas milega.)_\n\n` +
+						`• *Active Total Refers:* ${stats.referCount}\n` +
+						`• *Used for Rewards:* ${stats.spentReferPoints}\n` +
+						`• *Unspent Points:* ${stats.availablePoints}\n\n` +
 						`🔗 *Your Link:*\n\`${refLink}\``;
 					await sendOrEdit(chatId, messageId, text, [
 						[{ text: '🎁 Claim Rewards', callback_data: 'rewards_home', style: 'success' }],
@@ -2564,6 +2627,53 @@ const initBot = (webAppUrl) => {
 				console.error('[Telegram Bot Admin Input Error]:', err.message);
 			}
 		});
+		// Real-time forced-channel leave/rejoin detection when chat_member updates arrive
+		if (typeof bot.on === 'function') {
+			try {
+				bot.on('chat_member', async (ctx) => {
+					const upd = ctx.chatMember || ctx.update?.chat_member;
+					const targetUser = upd?.new_chat_member?.user;
+					if (!targetUser || targetUser.is_bot) return;
+					const targetUid = String(targetUser.id || '').trim();
+					if (!targetUid) return;
+					const fc = await checkForceJoin(targetUid);
+					if (fc.configError || !fc.channels || fc.channels.length === 0) return;
+					await handleRefereeChannelStatus(targetUid, fc.joined, {
+						username: String(targetUser.username || ''),
+						firstName: String(targetUser.first_name || ''),
+					});
+				});
+			} catch (e) {}
+		}
+		// Background forced-channel audit (every 2 min) catches silent channel leaves & rejoins
+		if (!global.refChannelAuditTimer) {
+			let auditing = false;
+			global.refChannelAuditTimer = setInterval(async () => {
+				if (auditing) return;
+				auditing = true;
+				try {
+					const cfg = await SettingsRepo.get();
+					const channels = getForceJoinChannels(cfg);
+					if (!cfg.forceJoinEnabled || channels.length === 0) return;
+					const referees = await BulkAccessRepo.listTrackedReferees();
+					for (const ref of referees) {
+						if (!ref.telegramUserId || isAdminUser(ref.telegramUserId)) continue;
+						const fc = await checkForceJoin(ref.telegramUserId);
+						if (fc.configError) break;
+						await handleRefereeChannelStatus(ref.telegramUserId, fc.joined, {
+							username: ref.refereeUsername,
+							firstName: ref.refereeName,
+						});
+						await new Promise((r) => setTimeout(r, 150));
+					}
+				} catch (e) {
+					console.warn('[Referral Audit Error]:', e?.message || e);
+				} finally {
+					auditing = false;
+				}
+			}, 2 * 60 * 1000);
+			if (typeof global.refChannelAuditTimer.unref === 'function') global.refChannelAuditTimer.unref();
+		}
 		if (typeof bot.catch === 'function') {
 			bot.catch((err) => {
 				console.error('[Telegram Bot] Update handler error:', err?.message || err);

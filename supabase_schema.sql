@@ -86,7 +86,9 @@ create table if not exists public.bulk_access (
   expires_at timestamptz,
   referred_by text not null default '',
   pending_referred_by text not null default '',
-  refer_status text not null default '' check (refer_status in ('', 'pending', 'verified', 'failed')),
+  refer_status text not null default '' check (refer_status in ('', 'pending', 'verified', 'left_channel', 'failed')),
+  referee_username text not null default '',
+  referee_name text not null default '',
   refer_count integer not null default 0 check (refer_count >= 0),
   spent_refer_points integer not null default 0 check (spent_refer_points >= 0),
   bonus_json integer not null default 0 check (bonus_json >= 0),
@@ -94,11 +96,21 @@ create table if not exists public.bulk_access (
   updated_at timestamptz not null default now()
 );
 
+-- Idempotent migration for existing databases
+alter table public.bulk_access add column if not exists referee_username text not null default '';
+alter table public.bulk_access add column if not exists referee_name text not null default '';
+alter table public.bulk_access drop constraint if exists bulk_access_refer_status_check;
+alter table public.bulk_access add constraint bulk_access_refer_status_check
+  check (refer_status in ('', 'pending', 'verified', 'left_channel', 'failed'));
+create index if not exists idx_bulk_access_referred_by on public.bulk_access (referred_by, refer_status)
+  where referred_by <> '';
+
 -- 6) Strict IP + Device Verification (1 Device & 1 IP = 1 Bot Account, No Multi-Refer)
 create table if not exists public.verifications (
   telegram_user_id text primary key,
   device_hash text not null default '',
   ip_hash text not null default '',
+  persist_hash text not null default '',
   user_agent text not null default '',
   status text not null default 'failed' check (status in ('verified', 'failed')),
   fail_reason text not null default '' check (fail_reason in ('', 'DUPLICATE_DEVICE', 'DUPLICATE_IP', 'VPN_DETECTED', 'FOREIGN_COUNTRY')),
@@ -107,7 +119,10 @@ create table if not exists public.verifications (
   updated_at timestamptz not null default now()
 );
 
--- Partial unique indexes guarantee no race condition can verify 2 accounts on same device or IP
+-- Idempotent migration for existing databases
+alter table public.verifications add column if not exists persist_hash text not null default '';
+
+-- Partial unique indexes guarantee no race condition can verify 2 accounts on same device, IP, or persistent browser token
 create unique index if not exists idx_verifications_unique_device
   on public.verifications (device_hash)
   where status = 'verified' and device_hash <> '';
@@ -115,6 +130,10 @@ create unique index if not exists idx_verifications_unique_device
 create unique index if not exists idx_verifications_unique_ip
   on public.verifications (ip_hash)
   where status = 'verified' and ip_hash <> '';
+
+create unique index if not exists idx_verifications_unique_persist
+  on public.verifications (persist_hash)
+  where status = 'verified' and persist_hash <> '';
 
 -- 7) Admin Stock Categories & Toing JSON Stock Items
 create table if not exists public.stock_categories (

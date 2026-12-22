@@ -15,12 +15,19 @@ function normalizeHash(val) {
   return String(val || '').trim().toLowerCase();
 }
 
+function isMissingColumnError(err) {
+  const code = String(err?.code || '');
+  const msg = String(err?.message || '');
+  return code === '42703' || code === 'PGRST204' || /column .* does not exist|could not find .* column/i.test(msg);
+}
+
 function formatRecord(row) {
   if (!row) return null;
   return {
     telegramUserId: String(row.telegram_user_id ?? row.telegramUserId ?? ''),
     deviceHash: String(row.device_hash ?? row.deviceHash ?? ''),
     ipHash: String(row.ip_hash ?? row.ipHash ?? ''),
+    persistHash: String(row.persist_hash ?? row.persistHash ?? ''),
     userAgent: String(row.user_agent ?? row.userAgent ?? ''),
     status: row.status === 'verified' ? 'verified' : 'failed',
     failReason: String(row.fail_reason ?? row.failReason ?? ''),
@@ -56,10 +63,11 @@ const VerificationRepo = {
     return Boolean(rec && rec.status === 'verified');
   },
 
-  async recordFailure({ tgUserId, deviceHash = '', ipHash = '', userAgent = '', failReason = '' }) {
+  async recordFailure({ tgUserId, deviceHash = '', ipHash = '', persistHash = '', userAgent = '', failReason = '' }) {
     const uid = normalizeUserId(tgUserId);
     const dHash = normalizeHash(deviceHash);
     const iHash = normalizeHash(ipHash);
+    const pHash = normalizeHash(persistHash);
     const ua = String(userAgent || '').slice(0, 300);
     const allowedReasons = new Set(['', 'DUPLICATE_DEVICE', 'DUPLICATE_IP', 'VPN_DETECTED', 'FOREIGN_COUNTRY']);
     const reason = allowedReasons.has(String(failReason || '')) ? String(failReason || '') : '';
@@ -70,19 +78,22 @@ const VerificationRepo = {
 
     const sb = getClient();
     if (sb) {
-      const { error } = await sb.from('verifications').upsert(
-        {
-          telegram_user_id: uid,
-          device_hash: dHash,
-          ip_hash: iHash,
-          user_agent: ua,
-          status: 'failed',
-          fail_reason: reason,
-          verified_at: null,
-          updated_at: new Date().toISOString(),
-        },
-        { onConflict: 'telegram_user_id' }
-      );
+      const payload = {
+        telegram_user_id: uid,
+        device_hash: dHash,
+        ip_hash: iHash,
+        persist_hash: pHash,
+        user_agent: ua,
+        status: 'failed',
+        fail_reason: reason,
+        verified_at: null,
+        updated_at: new Date().toISOString(),
+      };
+      let { error } = await sb.from('verifications').upsert(payload, { onConflict: 'telegram_user_id' });
+      if (error && isMissingColumnError(error)) {
+        delete payload.persist_hash;
+        ({ error } = await sb.from('verifications').upsert(payload, { onConflict: 'telegram_user_id' }));
+      }
       if (!error) return;
       if (isTableMissingError(error)) warnMissingTableOnce(error);
     }
@@ -91,6 +102,7 @@ const VerificationRepo = {
       telegramUserId: uid,
       deviceHash: dHash,
       ipHash: iHash,
+      persistHash: pHash,
       userAgent: ua,
       status: 'failed',
       failReason: reason,
@@ -98,10 +110,11 @@ const VerificationRepo = {
     });
   },
 
-  async verifyAndBind({ tgUserId, deviceHash, ipHash, userAgent = '' }) {
+  async verifyAndBind({ tgUserId, deviceHash, ipHash, persistHash = '', userAgent = '' }) {
     const uid = normalizeUserId(tgUserId);
     const dHash = normalizeHash(deviceHash);
     const iHash = normalizeHash(ipHash);
+    const pHash = normalizeHash(persistHash);
     const ua = String(userAgent || '').slice(0, 300);
 
     if (!uid || !dHash || !iHash) {
@@ -133,7 +146,7 @@ const VerificationRepo = {
             };
           }
 
-          // Strict check: device already verified by another account
+          // Strict check 1: hardware device fingerprint already verified by another TG account
           const { data: dupDevice } = await sb
             .from('verifications')
             .select('telegram_user_id')
@@ -144,23 +157,41 @@ const VerificationRepo = {
             .maybeSingle();
 
           if (dupDevice) {
-            await sb.from('verifications').upsert(
-              {
-                telegram_user_id: uid,
-                device_hash: dHash,
-                ip_hash: iHash,
-                user_agent: ua,
-                status: 'failed',
-                fail_reason: 'DUPLICATE_DEVICE',
-                verified_at: null,
-                updated_at: new Date().toISOString(),
-              },
-              { onConflict: 'telegram_user_id' }
-            );
+            await this.recordFailure({
+              tgUserId: uid,
+              deviceHash: dHash,
+              ipHash: iHash,
+              persistHash: pHash,
+              userAgent: ua,
+              failReason: 'DUPLICATE_DEVICE',
+            });
             return { ok: false, reason: 'DUPLICATE_DEVICE' };
           }
 
-          // Strict check: IP already verified by another account
+          // Strict check 2: persistent browser/storage token already verified by another TG account
+          if (pHash) {
+            const { data: dupPersist, error: pErr } = await sb
+              .from('verifications')
+              .select('telegram_user_id')
+              .neq('telegram_user_id', uid)
+              .eq('status', 'verified')
+              .eq('persist_hash', pHash)
+              .limit(1)
+              .maybeSingle();
+            if (!pErr && dupPersist) {
+              await this.recordFailure({
+                tgUserId: uid,
+                deviceHash: dHash,
+                ipHash: iHash,
+                persistHash: pHash,
+                userAgent: ua,
+                failReason: 'DUPLICATE_DEVICE',
+              });
+              return { ok: false, reason: 'DUPLICATE_DEVICE' };
+            }
+          }
+
+          // Strict check 3: public IP already verified by another TG account
           const { data: dupIp } = await sb
             .from('verifications')
             .select('telegram_user_id')
@@ -171,60 +202,58 @@ const VerificationRepo = {
             .maybeSingle();
 
           if (dupIp) {
-            await sb.from('verifications').upsert(
-              {
-                telegram_user_id: uid,
-                device_hash: dHash,
-                ip_hash: iHash,
-                user_agent: ua,
-                status: 'failed',
-                fail_reason: 'DUPLICATE_IP',
-                verified_at: null,
-                updated_at: new Date().toISOString(),
-              },
-              { onConflict: 'telegram_user_id' }
-            );
+            await this.recordFailure({
+              tgUserId: uid,
+              deviceHash: dHash,
+              ipHash: iHash,
+              persistHash: pHash,
+              userAgent: ua,
+              failReason: 'DUPLICATE_IP',
+            });
             return { ok: false, reason: 'DUPLICATE_IP' };
           }
 
           const nowIso = new Date().toISOString();
-          const { data: upserted, error: upErr } = await sb
+          const payload = {
+            telegram_user_id: uid,
+            device_hash: dHash,
+            ip_hash: iHash,
+            persist_hash: pHash,
+            user_agent: ua,
+            status: 'verified',
+            fail_reason: '',
+            verified_at: nowIso,
+            updated_at: nowIso,
+          };
+          let { data: upserted, error: upErr } = await sb
             .from('verifications')
-            .upsert(
-              {
-                telegram_user_id: uid,
-                device_hash: dHash,
-                ip_hash: iHash,
-                user_agent: ua,
-                status: 'verified',
-                fail_reason: '',
-                verified_at: nowIso,
-                updated_at: nowIso,
-              },
-              { onConflict: 'telegram_user_id' }
-            )
+            .upsert(payload, { onConflict: 'telegram_user_id' })
             .select('*')
             .single();
 
+          if (upErr && isMissingColumnError(upErr)) {
+            delete payload.persist_hash;
+            ({ data: upserted, error: upErr } = await sb
+              .from('verifications')
+              .upsert(payload, { onConflict: 'telegram_user_id' })
+              .select('*')
+              .single());
+          }
+
           if (upErr) {
-            // Partial unique index caught concurrent duplicate device/IP
+            // Partial unique index caught concurrent duplicate device/IP/persist token
             if (String(upErr.code) === '23505') {
               const reason = /ip/i.test(String(upErr.message || ''))
                 ? 'DUPLICATE_IP'
                 : 'DUPLICATE_DEVICE';
-              await sb.from('verifications').upsert(
-                {
-                  telegram_user_id: uid,
-                  device_hash: dHash,
-                  ip_hash: iHash,
-                  user_agent: ua,
-                  status: 'failed',
-                  fail_reason: reason,
-                  verified_at: null,
-                  updated_at: new Date().toISOString(),
-                },
-                { onConflict: 'telegram_user_id' }
-              );
+              await this.recordFailure({
+                tgUserId: uid,
+                deviceHash: dHash,
+                ipHash: iHash,
+                persistHash: pHash,
+                userAgent: ua,
+                failReason: reason,
+              });
               return { ok: false, reason };
             }
             if (isTableMissingError(upErr)) {
@@ -247,7 +276,7 @@ const VerificationRepo = {
       }
     }
 
-    // In-memory fallback
+    // In-memory fallback (still strictly enforces 1 device / 1 persist token / 1 IP = 1 TG account!)
     const self = memByUser.get(uid);
     if (self && self.status === 'verified') {
       return {
@@ -260,11 +289,12 @@ const VerificationRepo = {
 
     for (const [otherId, rec] of memByUser.entries()) {
       if (otherId === uid || rec.status !== 'verified') continue;
-      if (rec.deviceHash === dHash) {
+      if (rec.deviceHash === dHash || (pHash && rec.persistHash && rec.persistHash === pHash)) {
         memByUser.set(uid, {
           telegramUserId: uid,
           deviceHash: dHash,
           ipHash: iHash,
+          persistHash: pHash,
           userAgent: ua,
           status: 'failed',
           failReason: 'DUPLICATE_DEVICE',
@@ -277,6 +307,7 @@ const VerificationRepo = {
           telegramUserId: uid,
           deviceHash: dHash,
           ipHash: iHash,
+          persistHash: pHash,
           userAgent: ua,
           status: 'failed',
           failReason: 'DUPLICATE_IP',
@@ -290,6 +321,7 @@ const VerificationRepo = {
       telegramUserId: uid,
       deviceHash: dHash,
       ipHash: iHash,
+      persistHash: pHash,
       userAgent: ua,
       status: 'verified',
       failReason: '',

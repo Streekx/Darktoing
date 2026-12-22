@@ -80,18 +80,15 @@
     .brand {
       display: inline-flex;
       align-items: center;
-      gap: 10px;
+      gap: 9px;
       margin-bottom: 18px;
     }
 
     .brand-logo {
-      width: 38px;
-      height: 38px;
-      border-radius: 12px;
-      background: linear-gradient(135deg, #0f8f8c, #14b8a6);
-      color: #fff;
-      font-weight: 800;
-      font-size: 20px;
+      width: 36px;
+      height: 36px;
+      border-radius: 11px;
+      background: linear-gradient(145deg, #0b2e33 0%, #0d7573 56%, #14b8a6 100%);
       display: flex;
       align-items: center;
       justify-content: center;
@@ -101,7 +98,11 @@
     .brand-name {
       font-size: 18px;
       font-weight: 800;
-      letter-spacing: -0.02em;
+      letter-spacing: -0.03em;
+    }
+
+    .brand-name span {
+      color: var(--primary);
     }
 
     .icon-ring {
@@ -239,8 +240,14 @@
 <body>
   <div class="card">
     <div class="brand">
-      <div class="brand-logo">D</div>
-      <div class="brand-name">Dark Toing</div>
+      <div class="brand-logo" aria-hidden="true">
+        <svg width="22" height="22" viewBox="0 0 28 28" fill="none" xmlns="http://www.w3.org/2000/svg">
+          <path d="M6.5 6.5H13.4C18.35 6.5 21.8 9.65 21.8 14C21.8 18.35 18.35 21.5 13.4 21.5H6.5V6.5Z" stroke="#FFFFFF" stroke-width="2.5" stroke-linejoin="round" />
+          <path d="M12.2 10.6L16.2 14L12.2 17.4" stroke="#99F6E4" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" />
+          <circle cx="10.2" cy="14" r="1.45" fill="#FFFFFF" />
+        </svg>
+      </div>
+      <div class="brand-name">Dark<span>Toing</span></div>
     </div>
 
     <div class="icon-ring" id="iconRing">
@@ -256,7 +263,7 @@
         <span class="check-val" id="chkTg">Checking...</span>
       </div>
       <div class="check-row">
-        <span>Device Fingerprint</span>
+        <span>Device Hardware ID</span>
         <span class="check-val" id="chkDevice">Pending</span>
       </div>
       <div class="check-row">
@@ -314,56 +321,140 @@
         el.className = 'check-val' + (cls ? ' ' + cls : '');
       }
 
-      function getPersistentDeviceId() {
-        const key = 'dt_device_uid_v1';
+      // Separate persistent browser/cookie token (NEVER mixed into deterministic hardware hash!)
+      function getPersistToken() {
+        const key = 'dt_persist_v2';
+        let token = '';
         try {
-          let existing = localStorage.getItem(key);
-          if (!existing || existing.length < 16) {
-            const bytes = new Uint8Array(16);
-            if (window.crypto && window.crypto.getRandomValues) {
-              window.crypto.getRandomValues(bytes);
-              existing = Array.from(bytes, function (b) { return b.toString(16).padStart(2, '0'); }).join('');
-            } else {
-              existing = String(Date.now()) + '-' + Math.random().toString(16).slice(2) + Math.random().toString(16).slice(2);
-            }
-            localStorage.setItem(key, existing);
-          }
-          return existing;
-        } catch (e) {
-          return 'no-ls';
+          token = localStorage.getItem(key) || '';
+        } catch (e) {}
+        if (!token) {
+          try {
+            const m = document.cookie.match(/(?:^|;\s*)dt_persist_v2=([a-f0-9-]{16,80})/i);
+            if (m && m[1]) token = m[1];
+          } catch (e) {}
         }
+        if (!token || token.length < 16) {
+          const bytes = new Uint8Array(16);
+          if (window.crypto && window.crypto.getRandomValues) {
+            window.crypto.getRandomValues(bytes);
+            token = Array.from(bytes, function (b) { return b.toString(16).padStart(2, '0'); }).join('');
+          } else {
+            token = String(Date.now()) + 'x' + Math.random().toString(16).slice(2) + Math.random().toString(16).slice(2);
+          }
+        }
+        try { localStorage.setItem(key, token); } catch (e) {}
+        try { document.cookie = key + '=' + encodeURIComponent(token) + '; max-age=31536000; path=/; SameSite=Lax'; } catch (e) {}
+        return token;
       }
 
+      // Deterministic 2D canvas fingerprint (identical across TG accounts on same physical device)
       function getCanvasSignature() {
         try {
           const canvas = document.createElement('canvas');
-          canvas.width = 220;
-          canvas.height = 40;
+          canvas.width = 260;
+          canvas.height = 60;
           const ctx = canvas.getContext('2d');
           if (!ctx) return 'no-ctx';
+          const grad = ctx.createLinearGradient(0, 0, 260, 0);
+          grad.addColorStop(0, '#0b2e33');
+          grad.addColorStop(0.5, '#0f8f8c');
+          grad.addColorStop(1, '#14b8a6');
+          ctx.fillStyle = grad;
+          ctx.fillRect(0, 0, 260, 60);
+          ctx.fillStyle = 'rgba(255,255,255,0.85)';
+          ctx.beginPath();
+          ctx.arc(210, 30, 18, 0, Math.PI * 2);
+          ctx.fill();
           ctx.textBaseline = 'top';
-          ctx.font = '14px Arial';
-          ctx.fillStyle = '#0f8f8c';
-          ctx.fillRect(0, 0, 80, 20);
-          ctx.fillStyle = '#0f2424';
-          ctx.fillText('DarkToingVerify#1', 6, 8);
-          return canvas.toDataURL().slice(-120);
+          ctx.font = 'bold 16px Arial, sans-serif';
+          ctx.fillStyle = '#092020';
+          ctx.fillText('DarkToing_HW_#2026', 10, 12);
+          ctx.font = 'italic 12px Georgia, serif';
+          ctx.fillStyle = '#ffffff';
+          ctx.fillText('Cwm fjordbank glyphs 123', 10, 34);
+          return canvas.toDataURL();
         } catch (e) {
           return 'no-canvas';
         }
       }
 
+      // Deterministic WebGL GPU vendor/renderer + capabilities
       function getWebGLInfo() {
         try {
           const canvas = document.createElement('canvas');
           const gl = canvas.getContext('webgl') || canvas.getContext('experimental-webgl');
           if (!gl) return 'no-gl';
           const dbg = gl.getExtension('WEBGL_debug_renderer_info');
-          if (!dbg) return String(gl.getParameter(gl.RENDERER) || '');
-          return String(gl.getParameter(dbg.UNMASKED_VENDOR_WEBGL) || '') + '|' + String(gl.getParameter(dbg.UNMASKED_RENDERER_WEBGL) || '');
+          const vendor = dbg ? String(gl.getParameter(dbg.UNMASKED_VENDOR_WEBGL) || '') : '';
+          const renderer = dbg ? String(gl.getParameter(dbg.UNMASKED_RENDERER_WEBGL) || '') : String(gl.getParameter(gl.RENDERER) || '');
+          const maxTex = String(gl.getParameter(gl.MAX_TEXTURE_SIZE) || '');
+          const maxVp = String(gl.getParameter(gl.MAX_VIEWPORT_DIMS) || '');
+          const maxAttr = String(gl.getParameter(gl.MAX_VERTEX_ATTRIBS) || '');
+          return [vendor, renderer, maxTex, maxVp, maxAttr].join('|');
         } catch (e) {
           return 'no-gl';
         }
+      }
+
+      // Deterministic OfflineAudioContext DSP signature (very stable across WebViews on same phone)
+      function getAudioSignature() {
+        return new Promise(function (resolve) {
+          const done = (function () {
+            let called = false;
+            return function (val) {
+              if (called) return;
+              called = true;
+              resolve(val);
+            };
+          })();
+          const timer = setTimeout(function () { done('audio-timeout'); }, 1200);
+          try {
+            const Ctx = window.OfflineAudioContext || window.webkitOfflineAudioContext;
+            if (!Ctx) { clearTimeout(timer); return done('no-audio'); }
+            const ctx = new Ctx(1, 4410, 44100);
+            const osc = ctx.createOscillator();
+            osc.type = 'triangle';
+            osc.frequency.value = 10000;
+            const comp = ctx.createDynamicsCompressor();
+            comp.threshold.value = -50;
+            comp.knee.value = 40;
+            comp.ratio.value = 12;
+            comp.attack.value = 0;
+            comp.release.value = 0.25;
+            osc.connect(comp);
+            comp.connect(ctx.destination);
+            osc.start(0);
+            ctx.oncomplete = function (ev) {
+              clearTimeout(timer);
+              try {
+                const buf = ev.renderedBuffer.getChannelData(0);
+                let sum = 0;
+                for (let i = 1000; i < Math.min(buf.length, 4400); i++) {
+                  sum += Math.abs(buf[i]);
+                }
+                done(sum.toFixed(6));
+              } catch (e) {
+                done('audio-err');
+              }
+            };
+            const p = ctx.startRendering();
+            if (p && typeof p.then === 'function') {
+              p.then(function (rendered) {
+                clearTimeout(timer);
+                const buf = rendered.getChannelData(0);
+                let sum = 0;
+                for (let i = 1000; i < Math.min(buf.length, 4400); i++) {
+                  sum += Math.abs(buf[i]);
+                }
+                done(sum.toFixed(6));
+              }).catch(function () { clearTimeout(timer); done('audio-err'); });
+            }
+          } catch (e) {
+            clearTimeout(timer);
+            done('audio-err');
+          }
+        });
       }
 
       async function sha256Hex(str) {
@@ -371,7 +462,6 @@
           const buf = await window.crypto.subtle.digest('SHA-256', new TextEncoder().encode(str));
           return Array.from(new Uint8Array(buf)).map(function (b) { return b.toString(16).padStart(2, '0'); }).join('');
         }
-        // Simple deterministic fallback hash if subtle crypto is unavailable
         let h1 = 0xdeadbeef ^ str.length;
         let h2 = 0x41c6ce57 ^ str.length;
         for (let i = 0; i < str.length; i++) {
@@ -384,19 +474,24 @@
         return (h2 >>> 0).toString(16).padStart(8, '0') + (h1 >>> 0).toString(16).padStart(8, '0') + (str.length >>> 0).toString(16).padStart(8, '0') + 'dtfallback01';
       }
 
-      async function computeDeviceHash() {
+      // PURE deterministic hardware/OS fingerprint — identical across every Telegram ID on the same device!
+      async function computeHardwareHash() {
+        const audioSig = await getAudioSignature();
+        const canvasSig = await sha256Hex(getCanvasSignature());
         const parts = [
-          getPersistentDeviceId(),
-          String(screen.width || 0) + 'x' + String(screen.height || 0) + 'x' + String(screen.colorDepth || 0),
+          String(screen.width || 0) + 'x' + String(screen.height || 0),
+          String(screen.availWidth || 0) + 'x' + String(screen.availHeight || 0),
+          String(screen.colorDepth || 0),
           String(window.devicePixelRatio || 1),
-          String(Intl.DateTimeFormat().resolvedOptions().timeZone || ''),
           String(navigator.platform || ''),
-          String(navigator.language || ''),
           String(navigator.hardwareConcurrency || ''),
           String(navigator.deviceMemory || ''),
           String(navigator.maxTouchPoints || ''),
-          getCanvasSignature(),
-          getWebGLInfo()
+          String(Intl.DateTimeFormat().resolvedOptions().timeZone || ''),
+          String(navigator.language || ''),
+          canvasSig,
+          getWebGLInfo(),
+          audioSig
         ];
         return sha256Hex(parts.join('||'));
       }
@@ -439,16 +534,21 @@
         setCheck(chkNetwork, 'Checking...', '');
 
         try {
-          const deviceHash = await computeDeviceHash();
+          const deviceHash = await computeHardwareHash();
+          const persistToken = getPersistToken();
           const res = await fetch('/api/verify/device', {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
             body: JSON.stringify({
               initData: initData,
               deviceHash: deviceHash,
+              persistToken: persistToken,
               meta: {
                 tz: String(Intl.DateTimeFormat().resolvedOptions().timeZone || ''),
-                lang: String(navigator.language || '')
+                lang: String(navigator.language || ''),
+                screen: String(screen.width || 0) + 'x' + String(screen.height || 0),
+                cores: String(navigator.hardwareConcurrency || ''),
+                mem: String(navigator.deviceMemory || '')
               }
             })
           });
@@ -520,7 +620,6 @@
       }
 
       actionBtn.addEventListener('click', runVerification);
-      // Automatically run verification on open for smooth 1-tap UX
       runVerification();
     })();
   </script>

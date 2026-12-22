@@ -4067,6 +4067,54 @@ body.dark-theme .bottom-nav {
   transform: scale(0.92);
 }
 
+/* Tool Hub Segmented Switcher (Check FC + Bulk Tools) */
+.tool-seg-switch {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 6px;
+  padding: 5px;
+  margin-bottom: 12px;
+  background: var(--bg-card);
+  border: 1px solid rgba(15, 143, 140, 0.16);
+  border-radius: 16px;
+  box-shadow: var(--card-shadow);
+}
+
+.tool-seg-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 7px;
+  min-height: 40px;
+  padding: 0 12px;
+  border: none;
+  border-radius: 12px;
+  background: transparent;
+  color: var(--text-muted);
+  font-size: 13px;
+  font-weight: 700;
+  cursor: pointer;
+  transition: background 0.18s ease, color 0.18s ease, box-shadow 0.18s ease, transform 0.12s ease;
+}
+
+.tool-seg-btn:active {
+  transform: scale(0.97);
+}
+
+.tool-seg-btn.active {
+  background: linear-gradient(135deg, #0f8f8c 0%, #0d7573 100%);
+  color: #ffffff;
+  box-shadow: 0 6px 14px rgba(15, 143, 140, 0.28);
+}
+
+body.dark-theme .tool-seg-switch {
+  border-color: rgba(45, 212, 191, 0.18);
+}
+
+body.dark-theme .tool-seg-btn:not(.active) {
+  color: #9ca3af;
+}
+
 /* Check FC View Styles */
 .checkfc-wrap {
   display: flex;
@@ -5065,121 +5113,138 @@ select:focus {
         <div id="orderDetailView" class="hidden"></div>
       </section>
 
-      <!-- ================= 6. CHECK FC VIEW (LIVE SWIGGY/TOING VERIFICATION) ================= -->
-      <section id="tab-checkfc" class="view-panel">
-        <div class="checkfc-wrap">
-          <div class="checkfc-hero">
-            <div class="checkfc-hero-top">
-              <div class="checkfc-hero-title">
-                <div class="checkfc-hero-icon" aria-hidden="true">
-                  <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">
-                    <path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z" />
-                    <path d="M9 12l2 2 4-4" />
-                  </svg>
+      <!-- ================= 6. TOOL HUB (CHECK FC + BULK ORDER / CLAIM) ================= -->
+      <section id="tab-tool" class="view-panel">
+        <div class="tool-seg-switch" role="tablist" aria-label="Tools switcher">
+          <button type="button" class="tool-seg-btn active" id="toolSegFc" role="tab" aria-selected="true" onclick="setToolSubTab('fc')">
+            <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z" />
+              <path d="M9 12l2 2 4-4" />
+            </svg>
+            <span>Check FC</span>
+          </button>
+          <button type="button" class="tool-seg-btn" id="toolSegBulk" role="tab" aria-selected="false" onclick="setToolSubTab('bulk')">
+            <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <polygon points="13 2 3 14 12 14 11 22 21 10 12 10 13 2"></polygon>
+            </svg>
+            <span>Bulk Tools</span>
+          </button>
+        </div>
+
+        <!-- Sub-panel 1: Live Check FC -->
+        <div id="toolPanelFc">
+          <div class="checkfc-wrap">
+            <div class="checkfc-hero">
+              <div class="checkfc-hero-top">
+                <div class="checkfc-hero-title">
+                  <div class="checkfc-hero-icon" aria-hidden="true">
+                    <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">
+                      <path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z" />
+                      <path d="M9 12l2 2 4-4" />
+                    </svg>
+                  </div>
+                  <div>
+                    <h3>Check FC</h3>
+                    <p>Live check — Fresh hai ya Used, direct Swiggy/Toing se</p>
+                  </div>
                 </div>
-                <div>
-                  <h3>Check FC</h3>
-                  <p>Live check — Fresh hai ya Used, direct Swiggy/Toing se</p>
+              </div>
+
+              <div class="checkfc-stats">
+                <div class="checkfc-stat fresh">
+                  <div class="checkfc-stat-val" id="fcStatFresh">0</div>
+                  <div class="checkfc-stat-lbl">Fresh FC</div>
+                </div>
+                <div class="checkfc-stat used">
+                  <div class="checkfc-stat-val" id="fcStatUsed">0</div>
+                  <div class="checkfc-stat-lbl">Used / ₹0</div>
+                </div>
+                <div class="checkfc-stat other">
+                  <div class="checkfc-stat-val" id="fcStatOther">0</div>
+                  <div class="checkfc-stat-lbl">Expired / Err</div>
                 </div>
               </div>
-            </div>
 
-            <div class="checkfc-stats">
-              <div class="checkfc-stat fresh">
-                <div class="checkfc-stat-val" id="fcStatFresh">0</div>
-                <div class="checkfc-stat-lbl">Fresh FC</div>
-              </div>
-              <div class="checkfc-stat used">
-                <div class="checkfc-stat-val" id="fcStatUsed">0</div>
-                <div class="checkfc-stat-lbl">Used / ₹0</div>
-              </div>
-              <div class="checkfc-stat other">
-                <div class="checkfc-stat-val" id="fcStatOther">0</div>
-                <div class="checkfc-stat-lbl">Expired / Err</div>
-              </div>
-            </div>
-
-            <button class="btn-primary" id="btnCheckAllFc" onclick="checkAllAccountsFc()" style="width:100%;">
-              Check All Accounts FC
-            </button>
-          </div>
-
-          <div class="checkfc-filters" id="checkfcFilters">
-            <button type="button" class="checkfc-filter-btn active" id="fcFilterAll" onclick="setCheckFcFilter('all')">All</button>
-            <button type="button" class="checkfc-filter-btn" id="fcFilterFresh" onclick="setCheckFcFilter('fresh')">Fresh</button>
-            <button type="button" class="checkfc-filter-btn" id="fcFilterUsed" onclick="setCheckFcFilter('used')">Used</button>
-          </div>
-
-          <div id="checkfcAccountsList" class="checkfc-list"></div>
-
-          <div class="checkfc-json-card">
-            <button type="button" class="checkfc-json-toggle" onclick="toggleFcJsonDrawer()">
-              <span>Quick Check via Toing JSON</span>
-              <span id="fcJsonChevron" style="color:var(--text-muted); font-size:16px;">+</span>
-            </button>
-            <div class="checkfc-json-body hidden" id="fcJsonBody">
-              <textarea id="inputFcRawJson" class="checkfc-json-textarea" placeholder='Paste Toing JSON here ({"mobile":"...","tid":"...","token":"..."})'></textarea>
-              <button type="button" class="btn-primary" id="btnCheckJsonFc" onclick="checkJsonFc()" style="width:100%; min-height:40px;">
-                Check This JSON
+              <button class="btn-primary" id="btnCheckAllFc" onclick="checkAllAccountsFc()" style="width:100%;">
+                Check All Accounts FC
               </button>
-              <div id="fcJsonResult"></div>
+            </div>
+
+            <div class="checkfc-filters" id="checkfcFilters">
+              <button type="button" class="checkfc-filter-btn active" id="fcFilterAll" onclick="setCheckFcFilter('all')">All</button>
+              <button type="button" class="checkfc-filter-btn" id="fcFilterFresh" onclick="setCheckFcFilter('fresh')">Fresh</button>
+              <button type="button" class="checkfc-filter-btn" id="fcFilterUsed" onclick="setCheckFcFilter('used')">Used</button>
+            </div>
+
+            <div id="checkfcAccountsList" class="checkfc-list"></div>
+
+            <div class="checkfc-json-card">
+              <button type="button" class="checkfc-json-toggle" onclick="toggleFcJsonDrawer()">
+                <span>Quick Check via Toing JSON</span>
+                <span id="fcJsonChevron" style="color:var(--text-muted); font-size:16px;">+</span>
+              </button>
+              <div class="checkfc-json-body hidden" id="fcJsonBody">
+                <textarea id="inputFcRawJson" class="checkfc-json-textarea" placeholder='Paste Toing JSON here ({"mobile":"...","tid":"...","token":"..."})'></textarea>
+                <button type="button" class="btn-primary" id="btnCheckJsonFc" onclick="checkJsonFc()" style="width:100%; min-height:40px;">
+                  Check This JSON
+                </button>
+                <div id="fcJsonResult"></div>
+              </div>
             </div>
           </div>
         </div>
-      </section>
 
-      <!-- ================= 7. BULK VIEW (KEPT ACCESSIBLE) ================= -->
-      <section id="tab-bulk" class="view-panel">
-        <div class="bulk-page-wrap">
-          
-          <!-- Card 1: Bulk Claim -->
-          <div class="bulk-action-card" onclick="openBulkClaimModal()">
-            <div class="bulk-card-left">
-              <div class="bulk-icon-box purple-bg">
-                <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="3" y="8" width="18" height="4" rx="1"></rect><path d="M12 8v13m7-9v8a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2v-8"></path><path d="M7.5 8a2.5 2.5 0 0 1 0-5A4.8 8 0 0 1 12 8a4.8 8 0 0 1 4.5-5 2.5 2.5 0 0 1 0 5"></path></svg>
-              </div>
-              <div class="bulk-card-info">
-                <div class="bulk-card-title">Bulk Claim</div>
-                <div class="bulk-card-sub">Claim refer ₹50 free cash</div>
-                <div class="bulk-card-stat" id="bulkClaimableStat">
-                  <span class="bolt-icon">⚡</span>
-                  <span id="bulkClaimableText">1 claimable</span>
+        <!-- Sub-panel 2: Bulk Claim & Bulk Order -->
+        <div id="toolPanelBulk" class="hidden">
+          <div class="bulk-page-wrap">
+            <!-- Card 1: Bulk Claim -->
+            <div class="bulk-action-card" onclick="openBulkClaimModal()">
+              <div class="bulk-card-left">
+                <div class="bulk-icon-box purple-bg">
+                  <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="3" y="8" width="18" height="4" rx="1"></rect><path d="M12 8v13m7-9v8a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2v-8"></path><path d="M7.5 8a2.5 2.5 0 0 1 0-5A4.8 8 0 0 1 12 8a4.8 8 0 0 1 4.5-5 2.5 2.5 0 0 1 0 5"></path></svg>
+                </div>
+                <div class="bulk-card-info">
+                  <div class="bulk-card-title">Bulk Claim</div>
+                  <div class="bulk-card-sub">Claim refer ₹50 free cash</div>
+                  <div class="bulk-card-stat" id="bulkClaimableStat">
+                    <span class="bolt-icon">⚡</span>
+                    <span id="bulkClaimableText">1 claimable</span>
+                  </div>
                 </div>
               </div>
-            </div>
-            <div class="bulk-card-right">
-              <div class="bulk-val-col">
-                <div class="bulk-amount">₹50</div>
-                <div class="bulk-unit">per account</div>
+              <div class="bulk-card-right">
+                <div class="bulk-val-col">
+                  <div class="bulk-amount">₹50</div>
+                  <div class="bulk-unit">per account</div>
+                </div>
+                <div class="bulk-chevron">›</div>
               </div>
-              <div class="bulk-chevron">›</div>
             </div>
-          </div>
 
-          <!-- Card 2: Bulk Order -->
-          <div class="bulk-action-card" onclick="openBulkOrderModal()">
-            <div class="bulk-card-left">
-              <div class="bulk-icon-box purple-bg">
-                <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polygon points="13 2 3 14 12 14 11 22 21 10 12 10 13 2"></polygon></svg>
-              </div>
-              <div class="bulk-card-info">
-                <div class="bulk-card-title">Bulk Order</div>
-                <div class="bulk-card-sub">Order from many accounts at same time</div>
-                <div class="bulk-card-stat" id="bulkFreshStat">
-                  <span class="bolt-icon">⚡</span>
-                  <span id="bulkFreshText">1 fresh accounts</span>
+            <!-- Card 2: Bulk Order -->
+            <div class="bulk-action-card" onclick="openBulkOrderModal()">
+              <div class="bulk-card-left">
+                <div class="bulk-icon-box purple-bg">
+                  <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polygon points="13 2 3 14 12 14 11 22 21 10 12 10 13 2"></polygon></svg>
+                </div>
+                <div class="bulk-card-info">
+                  <div class="bulk-card-title">Bulk Order</div>
+                  <div class="bulk-card-sub">Order from many accounts at same time</div>
+                  <div class="bulk-card-stat" id="bulkFreshStat">
+                    <span class="bolt-icon">⚡</span>
+                    <span id="bulkFreshText">1 fresh accounts</span>
+                  </div>
                 </div>
               </div>
-            </div>
-            <div class="bulk-card-right">
-              <div class="bulk-val-col">
-                <div class="bulk-amount">10</div>
-                <div class="bulk-unit">max at once</div>
+              <div class="bulk-card-right">
+                <div class="bulk-val-col">
+                  <div class="bulk-amount">10</div>
+                  <div class="bulk-unit">max at once</div>
+                </div>
+                <div class="bulk-chevron">›</div>
               </div>
-              <div class="bulk-chevron">›</div>
             </div>
           </div>
-
         </div>
       </section>
 
@@ -5256,14 +5321,13 @@ select:focus {
         <span>Orders</span>
       </button>
 
-      <button class="nav-item" id="nav-checkfc" onclick="switchTab('checkfc')">
+      <button class="nav-item" id="nav-tool" onclick="switchTab('tool')">
         <span class="nav-icon-wrap">
-          <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
-            <path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z" />
-            <path d="M9 12l2 2 4-4" />
+          <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M14.7 6.3a1 1 0 0 0 0 1.4l1.6 1.6a1 1 0 0 0 1.4 0l3.77-3.77a6 6 0 0 1-7.94 7.94l-6.91 6.91a2.12 2.12 0 0 1-3-3l6.91-6.91a6 6 0 0 1 7.94-7.94l-3.76 3.76z" />
           </svg>
         </span>
-        <span>Check FC</span>
+        <span>Tool</span>
       </button>
     </nav>
 
@@ -5508,6 +5572,6 @@ select:focus {
 
   </div>
 
-  <script src="/js/app.js?v=20261221_2"></script>
+  <script src="/js/app.js?v=20261221_3"></script>
 </body>
 </html>

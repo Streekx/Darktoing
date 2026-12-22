@@ -3361,7 +3361,11 @@ router.post('/verify/device', async (req, res) => {
 			});
 		}
 
-		const deviceHash = hashIdentifier(`dev:${rawDeviceHash}`);
+		const deviceHash = hashIdentifier(`hw:${rawDeviceHash}`);
+		const rawPersistToken = String(body.persistToken || '').trim().toLowerCase();
+		const persistHash = /^[a-z0-9_-]{16,128}$/.test(rawPersistToken)
+			? hashIdentifier(`pt:${rawPersistToken}`)
+			: '';
 		const ipHash = hashIdentifier(`ip:${clientIp}`);
 		const userAgent = String(req.headers['user-agent'] || '').slice(0, 300);
 
@@ -3381,6 +3385,7 @@ router.post('/verify/device', async (req, res) => {
 				tgUserId,
 				deviceHash,
 				ipHash,
+				persistHash,
 				userAgent,
 				failReason: ipCheck.reason === 'FOREIGN_COUNTRY' ? 'FOREIGN_COUNTRY' : 'VPN_DETECTED',
 			});
@@ -3409,6 +3414,7 @@ router.post('/verify/device', async (req, res) => {
 			tgUserId,
 			deviceHash,
 			ipHash,
+			persistHash,
 			userAgent,
 		});
 
@@ -3434,12 +3440,15 @@ router.post('/verify/device', async (req, res) => {
 
 		let referralCredited = false;
 		if (result.newlyVerified) {
-			const refRes = await BulkAccessRepo.finalizeReferralOnVerify(tgUserId, 10);
+			const refRes = await BulkAccessRepo.finalizeReferralOnVerify(tgUserId, 10, {
+				username: auth.user?.username || '',
+				firstName: auth.user?.first_name || '',
+			});
 			if (refRes?.credited && refRes.referrerId) {
 				referralCredited = true;
 				sendVerifyBotMessage(
 					refRes.referrerId,
-					`🎉 <b>VERIFIED REFERRAL!</b>\n\nAapke link se join kiye user ne IP &amp; Device verification complete kar liya!\n\n• <b>Reward Points:</b> +1 (Available: ${refRes.availablePoints})\n• <b>Total Verified Refers:</b> ${refRes.referCount}\n\nReward claim karne ke liye <b>Refer &amp; Earn → Claim Rewards</b> open karein.`
+					`🎉 <b>VERIFIED REFERRAL!</b>\n\nAapke link se join kiye user ne IP &amp; Device verification complete kar liya!\n\n• <b>Active Total Refers:</b> ${refRes.referCount}\n• <b>Used for Rewards:</b> ${refRes.spentReferPoints}\n• <b>Unspent Points:</b> ${refRes.availablePoints}\n\nReward claim karne ke liye <b>Refer &amp; Earn → Claim Rewards</b> open karein.`
 				);
 			}
 

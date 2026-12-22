@@ -208,9 +208,40 @@ function setupTheme() {
 		localStorage.setItem('toing_theme', isDark ? 'dark' : 'light');
 	});
 }
+// Tool Hub Sub-Tab Switcher (Check FC | Bulk Tools)
+function setToolSubTab(sub) {
+	const target = sub === 'bulk' ? 'bulk' : 'fc';
+	state.toolSubTab = target;
+	const panelFc = document.getElementById('toolPanelFc');
+	const panelBulk = document.getElementById('toolPanelBulk');
+	const btnFc = document.getElementById('toolSegFc');
+	const btnBulk = document.getElementById('toolSegBulk');
+	if (panelFc) panelFc.classList.toggle('hidden', target !== 'fc');
+	if (panelBulk) panelBulk.classList.toggle('hidden', target !== 'bulk');
+	if (btnFc) {
+		btnFc.classList.toggle('active', target === 'fc');
+		btnFc.setAttribute('aria-selected', target === 'fc' ? 'true' : 'false');
+	}
+	if (btnBulk) {
+		btnBulk.classList.toggle('active', target === 'bulk');
+		btnBulk.setAttribute('aria-selected', target === 'bulk' ? 'true' : 'false');
+	}
+	if (target === 'fc' && typeof renderCheckFcList === 'function') {
+		renderCheckFcList();
+	} else if (target === 'bulk' && typeof updateBulkView === 'function') {
+		updateBulkView();
+	}
+}
 // Tab Switching
 function switchTab(tabName) {
-	if (tabName === 'tools') tabName = 'bulk';
+	let requestedSubTab = null;
+	if (tabName === 'tools' || tabName === 'bulk') {
+		tabName = 'tool';
+		requestedSubTab = 'bulk';
+	} else if (tabName === 'checkfc') {
+		tabName = 'tool';
+		requestedSubTab = 'fc';
+	}
 	state.activeTab = tabName;
 	document.querySelectorAll('.view-panel').forEach((panel) => {
 		panel.classList.remove('active');
@@ -222,13 +253,13 @@ function switchTab(tabName) {
 	});
 	const targetNav = document.getElementById(`nav-${tabName}`);
 	if (targetNav) targetNav.classList.add('active');
-	// Hide delivery banner on search, menu, cart and bulk tabs (matches decoders_toingbot)
+	// Hide delivery banner on search, menu, cart and tool tabs
 	const deliveryBanner = document.getElementById('deliveryBanner');
 	if (deliveryBanner) {
-		deliveryBanner.style.display = (tabName === 'search' || tabName === 'menu' || tabName === 'cart' || tabName === 'bulk' || tabName === 'checkfc') ? 'none' : 'flex';
+		deliveryBanner.style.display = (tabName === 'search' || tabName === 'menu' || tabName === 'cart' || tabName === 'tool') ? 'none' : 'flex';
 	}
-	if (tabName === 'checkfc' && typeof renderCheckFcList === 'function') {
-		renderCheckFcList();
+	if (tabName === 'tool') {
+		setToolSubTab(requestedSubTab || state.toolSubTab || 'fc');
 	}
 	// Handle sticky pay bar vs floating cart bar
 	const stickyPayBar = document.getElementById('cartStickyPayBar');
